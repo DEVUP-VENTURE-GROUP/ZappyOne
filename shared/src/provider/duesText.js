@@ -25,9 +25,9 @@ export function duesTextT(t, d) {
 /** The "payment done" / "last paid" content (same rules as duesPaidView in workerHome.js). */
 export function duesPaidT(t, dues, now = Date.now()) {
   const p = dues?.lastPaid;
-  if (!p?.at || !(p.amountPaise > 0)) return null;
+  if (!p?.at || !(p.amountPaise > 0)) return null; // eslint-disable-line sonarjs/no-inverted-boolean-check -- a missing amount must count as not above 0
   const line = t('sp.amt_paid_on_when', '{amt} paid on {when}').replace('{amt}', rupees(p.amountPaise)).replace('{when}', istWhenT(t, p.at));
-  const cleared = !(dues.duesPaise > 0);
+  const cleared = !(dues.duesPaise > 0); // eslint-disable-line sonarjs/no-inverted-boolean-check -- a missing amount must count as not above 0
   if (cleared && now - new Date(p.at).getTime() > 3 * 86400000) return null;
   return { cleared, title: cleared ? t('sp.payment_done', 'Payment done') : null, line, body: cleared ? t('sp.you_owe_zappyone_nothing_now', 'You owe ZappyOne nothing now.') : null };
 }

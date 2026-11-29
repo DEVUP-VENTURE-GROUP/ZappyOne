@@ -149,7 +149,7 @@ export default function WorkerDashboard() {
     };
     socket.on('kyc.rejected', onRejected);
     return () => socket.off('kyc.rejected', onRejected);
-  }, [token, dispatch, refetchMe]);
+  }, [token, dispatch, refetchMe, t]);
 
   // Location is shared app-wide while online (provider/OnlineLocation), not only on this page.
 

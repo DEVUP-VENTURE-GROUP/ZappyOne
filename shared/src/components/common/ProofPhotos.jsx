@@ -117,12 +117,10 @@ export default function ProofPhotos({
         </motion.div>
         <div className="flex-1 min-w-0">
           <p className={`text-sm font-extrabold ${done ? 'text-green-800' : 'text-zappy-900'}`}>
-            {done ? t('sp.proof_photos_ready', 'Proof photos ready') : (title ? t(labelKey(title), title) : t('sp.add_proof_of_work_photos', 'Add proof-of-work photos'))}
+            {proofHeadline(t, done, title)}
           </p>
           <p className={`text-[11px] font-medium mt-0.5 ${done ? 'text-green-600' : 'text-zappy-500'}`}>
-            {done
-              ? (ready > 1 ? t('sp.n_photos_uploaded_you_can_add_m_more', '{n} photos uploaded - you can add {m} more') : t('sp.n_photo_uploaded_you_can_add_m_more', '{n} photo uploaded - you can add {m} more')).replace('{n}', ready).replace('{m}', max - photos.length)
-              : (hint ? t(labelKey(hint), hint) : requiredNote ? t(labelKey(requiredNote), requiredNote) : t('sp.minimum_1_photo_required_before_marking_complete', 'Minimum 1 photo required before marking complete'))}
+            {proofSubline(t, { done, ready, left: max - photos.length, hint, requiredNote })}
           </p>
         </div>
         {/* Counter pill */}
@@ -206,4 +204,22 @@ export function readyKeys(photos = []) {
 export function photosSettled(photos = [], { min = 1 } = {}) {
   // At least `min` saved photos: none at all is not evidence either (it used to pass).
   return photos.filter((p) => !p.uploading && !p.error).length >= min && !photos.some((p) => p.uploading) && !photos.some((p) => p.error);
+}
+
+function proofHeadline(t, done, title) {
+  if (done) return t('sp.proof_photos_ready', 'Proof photos ready');
+  if (title) return t(labelKey(title), title);
+  return t('sp.add_proof_of_work_photos', 'Add proof-of-work photos');
+}
+
+function proofSubline(t, { done, ready, left, hint, requiredNote }) {
+  if (done) {
+    const text = ready > 1
+      ? t('sp.n_photos_uploaded_you_can_add_m_more', '{n} photos uploaded - you can add {m} more')
+      : t('sp.n_photo_uploaded_you_can_add_m_more', '{n} photo uploaded - you can add {m} more');
+    return text.replace('{n}', ready).replace('{m}', left);
+  }
+  if (hint) return t(labelKey(hint), hint);
+  if (requiredNote) return t(labelKey(requiredNote), requiredNote);
+  return t('sp.minimum_1_photo_required_before_marking_complete', 'Minimum 1 photo required before marking complete');
 }

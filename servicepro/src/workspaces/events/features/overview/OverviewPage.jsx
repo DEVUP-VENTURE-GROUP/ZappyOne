@@ -12,7 +12,7 @@ import { useI18n } from '@shared/i18n/I18nProvider';
  * up, and what they have earned. Every number comes from the server.
  */
 export default function OverviewPage() {
-  const { t, lang } = useI18n();
+  const { t } = useI18n();
   const { partner, verified } = useOutletContext();
   const { data, isLoading } = usePartnerOverviewQuery();
   const { data: newOnes } = usePartnerBookingsQuery({ status: 'confirmed' }, { skip: !verified });

@@ -46,5 +46,7 @@ export function useT() {
 /** Translates only inside Service Pro; every other app keeps its text exactly as it was. */
 export function useServiceProT() {
   const { t } = useI18n();
-  return import.meta.env.VITE_CLIENT_SURFACE === 'servicepro' ? t : (key, fallback) => fallback ?? key;
+  return import.meta.env.VITE_CLIENT_SURFACE === 'servicepro' ? t : passthroughT;
 }
+
+const passthroughT = (key, fallback) => fallback ?? key;
