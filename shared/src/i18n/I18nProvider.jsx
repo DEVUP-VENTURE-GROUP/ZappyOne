@@ -1,15 +1,43 @@
 import { createContext, useContext, useState, useCallback, useEffect } from 'react';
 import { translations, LANGUAGES, labelKey, fillIn } from './translations';
+import { spLoaded } from './spStore';
 
 const I18nCtx = createContext(null);
 const STORAGE_KEY = 'zappyLang';
+
+// Service Pro text is split into one file per language and loaded only when that language is
+// chosen. Outside the Service Pro build the table is empty, so no other app ships these files.
+const loaders = import.meta.env.VITE_CLIENT_SURFACE === 'servicepro' ? {
+  hi: () => import('./locales/hi'),
+  te: () => import('./locales/te'),
+  ta: () => import('./locales/ta'),
+  mr: () => import('./locales/mr'),
+  bn: () => import('./locales/bn'),
+} : {};
 
 export function I18nProvider({ children }) {
   const [lang, setLangState] = useState(() => {
     try { return localStorage.getItem(STORAGE_KEY) || 'en'; } catch { return 'en'; }
   });
 
+  const [loaded, setLoaded] = useState({ lang: 'en', dict: {} });
+
   useEffect(() => { document.documentElement.lang = lang; }, [lang]);
+
+  // Load the chosen language's Service Pro file (also on startup for a saved choice). Until it
+  // arrives, or if it cannot load, the screens keep showing English.
+  useEffect(() => {
+    const load = loaders[lang];
+    if (!load) return undefined;
+    let live = true;
+    load().then((m) => {
+      if (!live) return;
+      spLoaded.lang = lang;
+      spLoaded.dict = m.default;
+      setLoaded({ lang, dict: m.default });
+    }).catch(() => { /* keep English */ });
+    return () => { live = false; };
+  }, [lang]);
 
   const setLang = useCallback((l) => {
     if (!LANGUAGES.some((x) => x.code === l)) return;
@@ -20,8 +48,9 @@ export function I18nProvider({ children }) {
   /** t(key, englishFallback): translation for the active language, else English. */
   const t = useCallback((key, fallback) => {
     if (lang === 'en') return fallback ?? key;
-    return translations[lang]?.[key] ?? fallback ?? key;
-  }, [lang]);
+    const own = loaded.lang === lang ? loaded.dict[key] : undefined;
+    return own ?? translations[lang]?.[key] ?? fallback ?? key;
+  }, [lang, loaded]);
 
   return (
     <I18nCtx.Provider value={{ lang, setLang, t, languages: LANGUAGES }}>
