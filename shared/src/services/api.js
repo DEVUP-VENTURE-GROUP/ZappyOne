@@ -229,6 +229,7 @@ export const {
   useAdminMarkRefundedMutation,
   useAdminReconcilePaymentMutation,
   useLazyAdminNotificationHealthQuery,
+  useAdminIntegrationsQuery,
   useLazyAdminNotificationStatsQuery,
   useAdminSendNotificationMutation,
   useAdminBroadcastNotificationMutation,
@@ -348,6 +349,7 @@ export const {
   useGetReferralCodeQuery,
   useGetReferralHistoryQuery,
   useApplyReferralMutation,
+  usePartnerReferralQuery,
   // Worker public profile + leaderboard
   useGetWorkerPublicProfileQuery,
   // Diagnosis flow
@@ -443,6 +445,8 @@ export const {
   useAdminSendTestMessageMutation,
   useAdminUpdateMessageSettingsMutation,
   useAdminUpdateBoostTipsMutation,
+  useAdminPartnerReferralQuery,
+  useAdminUpdatePartnerReferralMutation,
   useAdminDispatchQuery,
   useAdminUpdateDispatchMutation,
   useAdminPartnerCommissionQuery,
@@ -485,6 +489,7 @@ export const {
   useSkipAccountPhotoMutation,
   useMarkReleaseSeenMutation,
   useReportReviewMutation,
+  useReplyToReviewMutation,
   useAdminReviewsQuery,
   useAdminModerateReviewMutation,
   useSetAccountNameMutation,
@@ -572,6 +577,8 @@ export const {
   useAdminClarifyShopKycMutation,
   useAdminBlockShopMutation,
   useAdminShopKycDocUrlsQuery,
+  useAdminProviderStoreQuery,
+  useAdminEditStoreItemMutation,
   // Repair vertical (admin)
   useAdminRepairListQuery,
   useAdminRepairCreateMutation,
@@ -734,7 +741,7 @@ export const {
   useProviderInspectionFeeQuery, useSetProviderInspectionFeeMutation,
   usePetProviderRatesQuery, useSavePetProviderRatesMutation,
 
-  useProviderMenuQuery, useSaveProviderMenuItemMutation, useRemoveProviderMenuItemMutation, useAdjustProviderMenuMutation, useStartMenuFromSamplesMutation,
+  useProviderMenuQuery, useSaveProviderMenuItemMutation, useRemoveProviderMenuItemMutation, useSetProviderMenuOfferMutation, useAdjustProviderMenuMutation, useStartMenuFromSamplesMutation,
   useBulkRepairProviderPricingMutation,
   useAdjustRepairProviderPricingMutation,
   useLazyRepairProviderSuggestedPricingQuery,

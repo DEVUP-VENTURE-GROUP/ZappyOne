@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { zappyBubble } from '../../modules/zappy-bubble';
 import { bubbleOff, onBubbleOff, setBubbleOff } from '../captain/bubblePref';
-import { zappyNative } from '@zappy/native';
+import { useCanRing } from '../components/RingPrompt';
 import { AppState, Linking, Pressable, ScrollView, StyleSheet, Switch, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { BarChart3, ChevronRight, Headphones, KanbanSquare, Landmark, LogOut, Mail, MessageSquareQuote, Phone, PhoneCall, PlusCircle, Repeat, Scale, ShieldCheck, Star, Wallet, type LucideIcon } from 'lucide-react-native';
@@ -17,6 +17,7 @@ import { colors, danger, ink, slate, zappy } from '@zappy/ui/theme/colors';
 import { radius } from '@zappy/ui/theme/radius';
 import { spacing } from '@zappy/ui/theme/spacing';
 import { DeleteAccountCard } from '@zappy/ui/components/account/DeleteAccountCard';
+import { InvitePartnersCard } from '@zappy/ui/provider/components/InvitePartnersCard';
 import { LegalLinks } from '@zappy/ui/components/account/LegalLinks';
 
 const ICONS: Record<string, LucideIcon> = { MessageSquareQuote, KanbanSquare, Repeat, BarChart3, Wallet, Landmark, Star, ShieldCheck, Scale, PlusCircle, Headphones };
@@ -37,19 +38,15 @@ const HINTS: Record<string, string> = {
 // The bubble over other apps while online, like a ride app's: shows whether Android allows it, with a way to turn it on.
 // A new job rings full-screen like a call, even with the phone locked; Android 14 and newer ask the pro to allow it.
 function RingSetting() {
-  const [on, setOn] = useState(zappyNative.canFullScreen());
-  useEffect(() => {
-    const sub = AppState.addEventListener('change', (st) => { if (st === 'active') setOn(zappyNative.canFullScreen()); });
-    return () => sub.remove();
-  }, []);
-  if (!zappyNative.available) return null;
+  const { available, on, open } = useCanRing();
+  if (!available) return null;
   return (
     <View style={[styles.card, styles.row]}>
       <View style={styles.flex}>
         <Text variant="bodySmall" weight="semibold">Ring like a call</Text>
         <Text variant="caption" color={ink[500]}>{on ? 'On. A new job fills your screen and rings, even when the phone is locked.' : 'Let a new job fill your screen and ring like a call, so you never miss one.'}</Text>
       </View>
-      {on ? <Text variant="caption" weight="bold" color="#047857">On</Text> : <Button label="Turn on" size="small" onPress={() => zappyNative.openFullScreenSettings()} />}
+      {on ? <Text variant="caption" weight="bold" color="#047857">On</Text> : <Button label="Turn on" size="small" onPress={open} />}
     </View>
   );
 }
@@ -125,6 +122,7 @@ export function ShopAccountPage() {
           ); })}
         </View>
 
+        <InvitePartnersCard />
         <RingSetting />
         <BubbleSetting />
         <View style={styles.cardFlat}>

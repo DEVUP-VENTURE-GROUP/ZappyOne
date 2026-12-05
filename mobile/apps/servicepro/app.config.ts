@@ -1,5 +1,7 @@
 import type { ExpoConfig } from 'expo/config';
-import { withInfoPlist, type ConfigPlugin } from 'expo/config-plugins';
+import { withAndroidManifest, withInfoPlist, type ConfigPlugin } from 'expo/config-plugins';
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const withOptionalPortrait = require('../../packages/core/config/optional-portrait');
 
 // expo-task-manager adds Background fetch on its own; ServicePro only runs location in the background, and Apple asks that no unused background mode be declared.
 const withoutBackgroundFetch: ConfigPlugin = (c) => withInfoPlist(c, (m) => {
@@ -47,6 +49,8 @@ const config: ExpoConfig = {
   },
   android: {
     package: 'com.zappyone.servicepro',
+    // Firebase for Android push (native FCM tokens the server sends to); an EAS secret file, so it never sits in git.
+    ...(process.env.GOOGLE_SERVICES_JSON ? { googleServicesFile: process.env.GOOGLE_SERVICES_JSON } : {}),
     adaptiveIcon: {
       backgroundColor: '#FFFFFF',
       foregroundImage: './assets/images/adaptive-icon.png',
@@ -95,4 +99,4 @@ const config: ExpoConfig = {
   owner: 'devup-ventures-01',
 };
 
-export default withoutBackgroundFetch(config);
+export default withOptionalPortrait(withoutBackgroundFetch(config), withAndroidManifest);
