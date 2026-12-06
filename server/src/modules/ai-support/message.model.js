@@ -1,0 +1,57 @@
+const mongoose = require('mongoose');
+
+/**
+ * One message in an assistant conversation. Text is stored AFTER redaction
+ * (ai-support/redact): an Aadhaar, card or bank number typed into the chat is
+ * never saved, logged or sent to the model.
+ *
+ * kind:
+ *   text             what the person wrote
+ *   answer           the assistant's reply
+ *   clarify          the assistant asking one question back
+ *   escalation_offer the assistant suggesting the support team (the app shows "Raise a ticket")
+ *   ticket           a ticket was opened or updated for this conversation
+ *   unavailable      the assistant could not answer (model down, timeout); the app offers a retry
+ *   notice           a system line (a person has taken over, a message went to the ticket)
+ */
+const KINDS = ['text', 'answer', 'clarify', 'escalation_offer', 'ticket', 'unavailable', 'notice'];
+
+const messageSchema = new mongoose.Schema(
+  {
+    conversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiSupportConversation', required: true },
+    owner: {
+      kind: { type: String, required: true },
+      id: { type: mongoose.Schema.Types.ObjectId, required: true },
+    },
+    role: { type: String, enum: ['user', 'assistant'], required: true },
+    kind: { type: String, enum: KINDS, required: true },
+    text: { type: String, maxlength: 4000, required: true },
+    redacted: { type: Boolean, default: false },
+    // Knowledge the answer was written from, by title, so the person can see where it came from.
+    sources: [{ _id: false, id: String, title: String }],
+    // Which restricted lookups ran for this answer (names only, never their results).
+    toolsUsed: [String],
+    ticket: {
+      id: { type: mongoose.Schema.Types.ObjectId, default: null },
+      reference: { type: String, default: null },
+      reused: { type: Boolean, default: false },
+    },
+    retryable: { type: Boolean, default: false },
+    model: { type: String, default: null },
+    latencyMs: { type: Number, default: null },
+    // Set by the app per send, so a retried request never posts the same message twice.
+    clientMessageId: { type: String, maxlength: 64, default: null },
+    // The person's message an assistant reply answers.
+    replyTo: { type: mongoose.Schema.Types.ObjectId, default: null },
+  },
+  { timestamps: true },
+);
+
+messageSchema.index({ conversationId: 1, createdAt: 1 });
+messageSchema.index(
+  { conversationId: 1, clientMessageId: 1 },
+  { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } },
+);
+
+module.exports = mongoose.model('AiSupportMessage', messageSchema);
+module.exports.KINDS = KINDS;

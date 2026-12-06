@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { useAdminSupportTicketsQuery, useAdminReplyTicketMutation } from '@shared/services/api';
+import { useAdminSupportTicketsQuery, useAdminReplyTicketMutation, useAdminAiSupportConversationQuery } from '@shared/services/api';
 import { SectionHeader, Card, PageLoader, Pagination, StatusBadge, Th, Td } from '../../ui/kit';
-import { MessageSquare, Send, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
+import { MessageSquare, Send, Loader2, ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 
 const PRIORITIES = { urgent: 'bg-red-100 text-red-700', high: 'bg-orange-100 text-orange-700', normal: 'bg-slate-100 text-slate-600', low: 'bg-green-100 text-green-700' };
 
@@ -11,6 +11,51 @@ const FROM = { admin: 'ZappyOne', user: 'Customer', worker: 'Pro', shop: 'Partne
 
 function PriorityBadge({ p }) {
   return <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full capitalize ${PRIORITIES[p] || PRIORITIES.normal}`}>{p}</span>;
+}
+
+/**
+ * The ZappyOne Assistant (AI) conversations behind a ticket, read-only. Loaded only when opened,
+ * through the ticket (the server never serves a conversation by its own id), and each read is audited.
+ */
+function AssistantTranscript({ ticketId }) {
+  const [show, setShow] = useState(false);
+  const { data, isFetching, isError } = useAdminAiSupportConversationQuery(ticketId, { skip: !show });
+  const conversations = data?.conversations || [];
+  return (
+    <div className="bg-violet-50/60 rounded-lg border border-violet-100 p-3">
+      <button type="button" onClick={() => setShow((v) => !v)} aria-expanded={show} className="flex items-center gap-1.5 text-xs font-bold text-violet-700">
+        <Sparkles size={12} /> {show ? 'Hide' : 'Show'} the AI assistant conversation
+      </button>
+      {show && (
+        <div className="mt-2 space-y-3">
+          {isFetching && <p className="text-xs text-slate-400">Loading…</p>}
+          {isError && <p className="text-xs text-red-600">Could not load the conversation.</p>}
+          {!isFetching && !isError && conversations.length === 0 && <p className="text-xs text-slate-500">No assistant conversation is linked to this ticket.</p>}
+          {conversations.map(({ conversation, messages }) => (
+            <div key={conversation._id} className="space-y-1.5">
+              {conversations.length > 1 && <p className="text-[10px] font-bold uppercase text-violet-700">{conversation.title || 'Conversation'} · {new Date(conversation.createdAt).toLocaleDateString('en-IN')}</p>}
+              {messages.length === 0 && <p className="text-xs text-slate-500">This conversation has no messages.</p>}
+              {/* Long conversations scroll inside the row instead of stretching the table. */}
+              <div className="max-h-96 overflow-y-auto space-y-1.5 pr-1">
+                {messages.map((m) => (
+                  <div key={m._id} className={`rounded-md px-2.5 py-1.5 text-xs ${m.role === 'user' ? 'bg-white border border-slate-100 mr-8' : 'bg-violet-100/60 ml-8'}`}>
+                    <p className="text-[10px] font-bold uppercase text-slate-500">
+                      {m.role === 'user' ? (FROM[conversation.owner?.kind] || 'Customer') : 'Assistant (AI)'}
+                      {m.toolsUsed?.length ? ` · looked up ${m.toolsUsed.join(', ')}` : ''}
+                      {m.kind === 'unavailable' ? ' · could not answer' : ''}
+                    </p>
+                    <p className="text-slate-700 whitespace-pre-line break-words">{m.text}</p>
+                    <p className="text-[10px] text-slate-400">{new Date(m.createdAt).toLocaleString('en-IN')}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          <p className="text-[10px] text-slate-400">Sensitive numbers (Aadhaar, cards, bank, phone, OTPs) were removed before saving.</p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function TicketRow({ ticket }) {
@@ -40,6 +85,7 @@ function TicketRow({ ticket }) {
         <Td>
           <p className="font-semibold text-slate-800 text-sm truncate max-w-[200px]">{ticket.subject}</p>
           <p className={`text-xs ${['feature_request', 'complaint'].includes(ticket.category) ? 'font-bold text-zappy-700' : 'text-slate-400'}`}>{TOPIC[ticket.category] || ticket.category}</p>
+          {ticket.source === 'ai_assistant' && <span className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-700"><Sparkles size={10} /> Via AI assistant</span>}
         </Td>
         <Td><StatusBadge status={ticket.status} /></Td>
         <Td><PriorityBadge p={ticket.priority} /></Td>
@@ -58,6 +104,7 @@ function TicketRow({ ticket }) {
                 <p className="text-xs font-bold text-slate-500 mb-1">What they wrote{ticket.raiser?.phone ? ` · ${ticket.raiser.phone}` : ''}</p>
                 <p className="text-sm text-slate-700 whitespace-pre-line">{ticket.description}</p>
               </div>
+              {ticket.source === 'ai_assistant' && <AssistantTranscript ticketId={ticket._id} />}
               {/* Thread */}
               {ticket.messages?.length > 0 && (
                 <div className="space-y-2">

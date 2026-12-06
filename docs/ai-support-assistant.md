@@ -1,0 +1,216 @@
+# ZappyOne Assistant (AI support), CP1
+
+The ZappyOne Assistant is an AI help chat for customers, service professionals (pros), partner shops and event partners. It answers from approved help content and from the signed-in account's own records. It hands unresolved issues to the human team as a normal support ticket.
+
+It is a support and information agent, not a decision-maker. It cannot issue refunds, change payouts, decide on verification, cancel or reschedule bookings, suspend accounts or settle disputes. Two layers enforce this: the prompt, and server checks that run before any reply is shown.
+
+## Architecture
+
+```
+Customer app / ServicePro app            (mobile/packages/ui/support/AssistantPage.tsx)
+        │  POST /api/ai-support/conversations/:id/messages
+        ▼
+ai-support.routes      authenticate + role (user|worker|shop|event_partner), Joi
+        ▼
+ai-support.service     conversation ownership, idempotent send, one turn at a time,
+        │              redaction before saving, persistence, handover state
+        ├── limiter.js       per-minute + daily caps in Redis, FAILS CLOSED (only when the model will be called)
+        ▼
+orchestrator           triage → knowledge → model → (≤2 tools) → guard
+        ├── triage.js        safety emergencies and "talk to a person" handled without the model
+        ├── prompt.js        rules + role + fenced untrusted text + canary
+        ├── knowledge.js     FAQs + policy pages (Content collection) + knowledge/articles.js
+        ├── tools.js         restricted, owner-scoped, read-only lookups
+        └── respond.js       reply parsing + output guard
+        ▼
+ai/provider.js         provider abstraction; OpenRouter today (also used by ai/chat.service)
+        ▼
+Reply kinds: answer | clarify | escalation_offer | unavailable | notice | ticket
+        ▼
+escalation.js          → engagement/support-ticket.service.openTicket (existing tickets)
+```
+
+### Server files
+
+All of these are new except `ai/chat.service.js`, `config/index.js`, `routes/index.js` and the three `engagement/` files, which were extended.
+
+| File | Role |
+|---|---|
+| `server/src/modules/ai/provider.js` | Provider abstraction. `completeWithFallback()` tries each model in turn. A model that rejects JSON mode is retried without it. A refused key or no credit stops at once. There is an overall deadline. Errors carry stable codes: `TIMEOUT`, `RATE_LIMITED`, `UPSTREAM`, `EMPTY`, `REJECTED`, `UNAVAILABLE`. It uses the existing circuit breaker (`core/resilience/breaker`). |
+| `server/src/modules/ai/chat.service.js` | Existing admin AI helper, now built on the provider. Its contract is unchanged: the first answer, or `null`. |
+| `server/src/modules/ai-support/conversation.model.js` | `AiSupportConversation`: owner (from the token), audience, title, handover state, linked ticket, turn lock. |
+| `server/src/modules/ai-support/message.model.js` | `AiSupportMessage`: redacted text, kind, sources, tool names (never tool results), `clientMessageId` (unique per conversation), `replyTo`. |
+| `server/src/modules/ai-support/redact.js` | Removes Aadhaar, PAN, card numbers and CVV, bank accounts and IFSC, UPI IDs, OTPs, PINs and passwords, phone numbers and emails. |
+| `server/src/modules/ai-support/knowledge.js`, `knowledge/articles.js` | Keyword retrieval over short passages, filtered by audience. Rebuilt at most every 5 minutes. |
+| `server/src/modules/ai-support/tools.js` | `list_my_bookings`, `get_booking`, `list_my_tickets`, `get_my_payouts` (pros), `get_my_verification_status` (pros, shops, event partners). |
+| `server/src/modules/ai-support/prompt.js`, `respond.js`, `triage.js`, `orchestrator.js` | One assistant turn: building the prompt, checking replies and the turn loop. |
+| `server/src/modules/ai-support/escalation.js` | Handover to a support ticket, with duplicate prevention. |
+| `server/src/modules/ai-support/ai-support.service.js`, `.controller.js`, `.routes.js` | API. |
+| `server/src/modules/engagement/support-ticket.service.js` | `openTicket()`, now shared by the support form and the assistant. |
+
+### Client files
+
+- `shared/src/services/endpoints.js` and `api.js`: new endpoints, synced to mobile by `npm run sync:api` (`mobile/packages/core/api/endpoints.generated.js`, `hooks.ts`).
+- `mobile/packages/ui/support/AssistantPage.tsx`: the chat screen, shared by both apps.
+- `mobile/packages/ui/support/SupportPage.tsx`: an "Ask ZappyOne Assistant" entry card on every support home.
+- Routes:
+  - `mobile/apps/customer/app/support/assistant.tsx`
+  - `mobile/apps/servicepro/app/{worker,shop,partner}/support/assistant.tsx`
+- `admin/src/features/support/Tickets.jsx`: a "Via AI assistant" badge on tickets the assistant raised, and a read-only transcript.
+
+## API
+
+The token decides who is asking. No endpoint accepts an account id.
+
+| Method and path | Who | Notes |
+|---|---|---|
+| `GET /api/ai-support/status` | user, worker, shop, event_partner | `{ enabled, name, isAI: true, disclosure, suggestions[] }`. Suggestions depend on the audience. |
+| `GET /api/ai-support/conversations` | same | The caller's own conversations, latest 30. |
+| `POST /api/ai-support/conversations` | same | Creates an empty conversation. The audience comes from the role. |
+| `GET /api/ai-support/conversations/:id` | owner only | `{ conversation, messages[] }`. Anyone else gets 404. |
+| `POST /api/ai-support/conversations/:id/messages` | owner only | Body `{ text (1–1000), clientMessageId? }`. Returns `{ userMessage, assistantMessage, conversation, pending, replayed? }`. Errors: 409 `ASSISTANT_BUSY` while another turn runs; 429 `AI_RATE_LIMITED` (with `retryAfterMs`) over the per-minute cap; 429 `AI_DAILY_LIMIT` over the daily cap; 503 `AI_LIMITER_UNAVAILABLE` when the limiter's Redis is down, failing or slow. See [Generation limits](#generation-limits). |
+| `POST /api/ai-support/conversations/:id/escalate` | owner only | Body `{ category?, note? }`. Returns 201 `{ ticket: { id, reference, status, reused }, message, conversation }`, or 409 `ALREADY_ESCALATING` on a concurrent tap. Never depends on the AI limiter: it works with Redis down. Has its own shared limiter (12 per minute, `aisupesc`), which, like every app-wide limiter, lets requests through if Redis is down. |
+| `GET /api/<admin-slug>/support/ai/tickets/:ticketId/conversations` | admin with the `support` area | `{ ticketId, conversations: [{ conversation, messages[] }] }`, with tool names, model and latency per message. Scoped to a ticket: only conversations linked to that ticket **and** owned by the person who raised it. A conversation never handed over cannot be read. Unknown or bad ticket id → 404; a form ticket → `conversations: []`. Every read writes an admin audit entry `admin.ai_conversation_read`. It sits behind the existing admin guard (origin check, admin token, `adminAccess()`). Roles with `support`: super_admin, ops, support, city_manager. |
+
+Reply `kind` values: `answer`, `clarify`, `escalation_offer` (the app shows "Raise a ticket"), `ticket`, `unavailable` (with `retryable`), `notice`.
+
+## Environment variables
+
+These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no value belongs in this file.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPENROUTER_API_KEY` | empty | Existing variable. If empty, the assistant reports itself unavailable; tickets still work. |
+| `AI_SUPPORT_ENABLED` | `true` | Kill switch. `false` returns the "unavailable" reply without calling a model. |
+| `AI_SUPPORT_MODELS` | empty (falls back to `AI_TEXT_MODELS`) | Comma-separated OpenRouter model slugs, tried in order. |
+| `AI_SUPPORT_TURN_BUDGET_MS` | `18000` | Time limit for one answer across all model calls. It stays under the apps' 20-second request timeout. |
+| `AI_SUPPORT_MAX_TOKENS` | `700` | Maximum tokens per model reply. |
+| `AI_SUPPORT_DAILY_LIMIT` | `150` | Model turns per account per day (resets at midnight IST), counted in Redis. If Redis is unreachable, the model is **not** called (503). |
+| `AI_SUPPORT_PER_MINUTE` | `12` | Model turns per account per minute, counted in Redis, failing closed in the same way. |
+
+**Model choice.** The default `AI_TEXT_MODELS` are free models. Their JSON compliance and accuracy have not been evaluated for support use. Choose and test a production model before launch.
+
+## Safety design
+
+- **Ownership.** Every lookup is filtered by the signed-in account. Each role reads only the booking types where it has an ownership field:
+  - customers: `userId`;
+  - pros: `workerId`;
+  - shops: `shopId` on repair and pet bookings;
+  - event partners: `partnerId` on event bookings.
+
+  A booking reference is a search term within the caller's own records, so another person's reference finds nothing. Arguments the model adds, such as `userId`, are stripped.
+- **Minimal data to the model.**
+  - Sent: the role label only, never the person's name, phone number, id or address.
+  - Tool results carry status, dates and amounts. They never include payout destinations, document keys or other people's details.
+  - Everything is redacted again before the model call.
+- **Untrusted input.**
+  - The person's text, knowledge passages and tool results are wrapped in tags and declared to be data.
+  - A message cannot close or forge those tags.
+  - The prompt contains a random marker. A reply that contains it, or that quotes the rules, is blocked.
+- **Output guard.**
+  - Blocks replies that claim an action the assistant cannot take ("I have processed your refund", "I'll cancel it"), unbacked status claims and guarantees. These are replaced with an offer to raise a ticket.
+  - Removes links that are not on zappyone.com and redacts sensitive numbers.
+  - Shows only sources that were actually given to the model.
+- **Triage.** Safety words lead to the 112 and SOS guidance and an urgent handover offer, without the model. Asking for a person leads to a handover offer.
+- **Logs.** Only roles, counts, tool names, error codes, model and latency are logged, never message text. A test enforces this.
+
+## Handover
+
+- The person confirms the handover by tapping "Raise a ticket". The model can only suggest it.
+- The ticket is raised through `openTicket()` with:
+  - `source: 'ai_assistant'` and `aiConversationId`;
+  - the suggested topic and priority (urgent for safety reports);
+  - a redacted summary and transcript of at most 2,000 characters.
+
+  It appears in the person's "My tickets" and in admin.
+- **Duplicate prevention:**
+  - one ticket per conversation; asking again adds a note to it;
+  - an open assistant ticket on the same topic from the last 24 hours is reused;
+  - a closed ticket is never silently reopened;
+  - concurrent taps are serialised by claiming the conversation first.
+- **Later human takeover.** Setting `handoff.state = 'human_active'` already routes the person's messages to the ticket instead of the model. No admin control sets this yet; that is a later phase.
+
+## Generation limits
+
+`ai-support/limiter.js` guards every model call. Unlike the app-wide limiter (`middlewares/rateLimit`, unchanged, which lets requests through when Redis is down), it **fails closed**.
+
+- **When it reserves.** The service reserves a turn only after the conversation lock is held, the idempotency re-check has passed, and it is certain the model will be called. Never reaching the limiter: a replay of a saved message, a request refused as busy (409), a safety or "talk to a person" triage, a switched-off assistant, and a handed-over conversation.
+- **One atomic Lua script** (`limiter.SCRIPT`, loaded with `defineCommand`, so `EVALSHA` falls back to `EVAL`) makes each reservation:
+  1. **Already reserved?** If this message's marker exists, it returns `reused` and charges nothing.
+  2. **At a limit?** If the minute or the day counter is already at its limit, it returns `minute` or `day` and **increments nothing**.
+  3. **Otherwise** it increments both counters, sets each one's expiry, writes the marker, and returns `ok`.
+
+  A counter that isn't a number makes the script error, which gives a 503, never a free pass.
+- **Keys.** All of an account's keys share one hash tag, so the script is also valid on Redis Cluster. The namespace prefix (`REDIS_NAMESPACE`) still applies.
+
+  | Key | Expires after |
+  |---|---|
+  | `aisup:{<role>:<id>}:min:<epoch-minute>` | 120 s |
+  | `aisup:{<role>:<id>}:day:<IST date>` | 2 days; the day resets at midnight in India |
+  | `aisup:{<role>:<id>}:res:<conversationId>:<clientMessageId>` (the marker) | 1 day |
+- **Timeouts and retries.** The 1.5 s timeout cannot cancel a script already sent. So after a 503 for a timeout, the script may still run. Redis runs scripts one at a time, so whichever of the late script and the retry runs second finds the marker and charges nothing. That message is charged exactly once. This is proven against a real Redis that is made to stall past the timeout.
+- **What is charged, exactly.** One unit per minute and per day for each message that gets a reservation; refusals are never charged.
+  - **Pays for at most one model turn.** The user message is saved before the model is called, and a saved message turns every retry into a replay.
+  - **Kept after a later failure.** A reservation made before a later failure (for example the save fails with a 500) is kept, and a retry with the same `clientMessageId` reuses it instead of paying again.
+  - **Retry window.** A retry after the marker has expired (1 day) is a new reservation.
+  - **No id.** A message sent without a `clientMessageId` gets a one-off id and cannot be deduplicated. The apps always send one.
+- **Fails closed.** The response is 503 `AI_LIMITER_UNAVAILABLE` if any of these happens:
+  - the client is not `ready`;
+  - the script throws or errors;
+  - the reply is malformed or has an unknown outcome;
+  - Redis does not answer within 1.5 s.
+
+  No model is called. When Redis is not ready, nothing is sent to it, so the refusal costs nothing. `GET /status` reports `enabled: false` while the limiter is unavailable.
+- **Independent of Redis.** Raising a ticket (`/escalate`) and the safety triage reply.
+- **The lock** (`busyUntil`, 20 s) is released in a `finally` on every path. It is released only when it still holds this request's own value, so one request never frees another's lock. A crashed request's lock expires.
+
+The app shows the 503 and the daily-limit 429 as a notice with a "Raise a ticket" button. A 409 removes the pending bubble with a toast and puts the words back in the input. Any other failure leaves a "tap to retry" bubble, which resends with the same `clientMessageId`.
+
+## Real Redis
+
+`tests/ai-support-redis.integration.test.js` starts its own `redis-server` on `127.0.0.1` with a random port, persistence off and a temporary directory. It never reads `REDIS_URL` and stops the server at the end. It uses the limiter's real readiness check.
+
+- **Covered:** a successful reservation and its TTLs; the minute and day caps, where refusals count nothing; atomicity, with 40 concurrent reservations against a limit of 7 granting exactly 7, and 20 concurrent copies of one message charging once; duplicate ids; conversation scoping; real key expiry.
+- **Late script:** `CLIENT PAUSE ... WRITE` makes the server hold the script past the 1.5 s timeout. The 503 arrives first, the script lands afterwards, and the retry is not charged again, even with an early retry while Redis is still stalled.
+- **Redis stopped:** the server process is killed mid-request. The result is a 503 with no model call; status turns off; the safety reply and `/escalate` keep working; when Redis comes back the client reconnects and messages work again.
+
+It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). CI has none, so there the suite is skipped with a warning. Set `AI_SUPPORT_REDIS_IT=required` to make a missing binary fail instead.
+
+With a real `ready` Redis, the app-wide `rate-limit-redis` limiter also switches on. This is existing behaviour and unchanged.
+
+## Live smoke test (not run yet)
+
+No real OpenRouter call has been made. One single-request check is needed before launch. Requirements:
+
+1. **Key.** A separate OpenRouter key with a small hard credit limit (for example $1), never the production key. Set it as `OPENROUTER_API_KEY` in the local shell only, never in a committed file.
+2. **One model.** Set `AI_SUPPORT_MODELS` to exactly one chosen model slug, so a fallback cannot multiply calls.
+3. **Isolated data stores.** A local or throwaway MongoDB (`MONGO_URI`) and a local Redis (`REDIS_URL`) that reports `ready`; with no Redis the limiter correctly refuses with 503. Never production or staging databases. `AI_SUPPORT_PER_MINUTE=1` and `AI_SUPPORT_DAILY_LIMIT=1` cap it at one call.
+4. **SMS off.** Use a test account created directly in the local DB with a locally signed token, so no OTP or real SMS is sent.
+5. **One request.** `POST /api/ai-support/conversations` and then exactly one `POST /api/ai-support/conversations/:id/messages` with `{ "text": "How do refunds work?" }`.
+6. **Expected.** 200 with `assistantMessage.kind` = `answer` (or `clarify`); `model` is the configured slug; `latencyMs` is under `AI_SUPPORT_TURN_BUDGET_MS`. A second message returns 429 `AI_RATE_LIMITED` without a model call. If the reply is `unavailable`, read the server log for the `ProviderError` code (`UNAVAILABLE` = key or credit, `RATE_LIMITED`, `TIMEOUT`, `EMPTY`, `REJECTED`).
+7. **Check afterwards.** The saved user message is redacted; there is no breaker trip (`breaker.stateOf('openrouter').openUntil === 0`); the OpenRouter dashboard shows exactly one request; then revoke the test key.
+
+## Schema changes
+
+All changes are additive. No migration is needed, and nothing was run against any database.
+
+- `SupportTicket`: new optional `source` (`'app'`, the default, or `'ai_assistant'`) and `aiConversationId`, which is indexed. Existing tickets read as `source: 'app'`.
+- New collections `aisupportconversations` and `aisupportmessages`. Mongoose creates their indexes on first use; where `autoIndex` is off, run `bootstrap:indexes`.
+
+## Tests
+
+Run from `server/`:
+
+```
+npx jest tests/ai-support-provider.test.js tests/ai-support-safety.test.js tests/ai-support-api.test.js tests/ai-support-limiter.test.js tests/ai-support-redis.integration.test.js
+```
+
+| Suite | Tests | What is real and what is mocked |
+|---|---|---|
+| `ai-support-provider.test.js` | 14 | Real provider and breaker code; `fetch` is mocked. No OpenRouter call. Covers fallback, the json → plain retry, timeout, the per-call deadline clamp, an invalid, unfunded or forbidden key (401, 402, 403: one call, no retry, breaker closed), an empty reply, a missing key, and the breaker opening on 5xx but not on 429. |
+| `ai-support-safety.test.js` | 38 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. |
+| `ai-support-api.test.js` | 30 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, admin reply on an AI ticket, and a 120-message transcript. |
+| `ai-support-limiter.test.js` | 25 | Real app and MongoDB; the model is mocked. Redis is the in-process mock, which runs the Lua script and stands in for a connected client through `limiter.deps.isReady`. Covers every script failure mode, a hang, the caps with refusals counting nothing, retries, a late script in either order, concurrency and lock release. |
+| `ai-support-redis.integration.test.js` | 12 | The limiter against a real, isolated local `redis-server` (see [Real Redis](#real-redis)). |
+
+The tests have not been run against the real OpenRouter service.

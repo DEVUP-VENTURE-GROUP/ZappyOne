@@ -1,0 +1,224 @@
+/**
+ * ZappyOne Assistant conversations: create, list, read, send, hand over.
+ *
+ * Every function takes `ctx` = { role, sub } from the verified token and
+ * filters by it; a conversation id that is not yours is simply not found.
+ */
+const mongoose = require('mongoose');
+const logger = require('../../core/logger');
+const Conversation = require('./conversation.model');
+const Message = require('./message.model');
+const { redact } = require('./redact');
+const { answerTurn, enabled } = require('./orchestrator');
+const { triage } = require('./triage');
+const { reserveTurn, ready: limiterReady } = require('./limiter');
+const escalation = require('./escalation');
+
+const AUDIENCE = { user: 'customer', worker: 'servicepro', shop: 'servicepro', event_partner: 'servicepro' };
+const LOCK_MS = 30_000;
+const HISTORY_KINDS = ['text', 'answer', 'clarify', 'escalation_offer'];
+
+const DISCLOSURE = 'I\'m the ZappyOne Assistant, an AI. I can explain how ZappyOne works, check your own bookings and tickets, and raise a ticket with the human team. I can\'t issue refunds, change payouts or make account decisions. Please don\'t share Aadhaar, card, bank details or OTPs here.';
+const SUGGESTIONS = {
+  customer: ['Where is my booking?', 'How do refunds work?', 'How do I cancel a booking?', 'Is my repair covered by warranty?', 'Talk to the support team'],
+  servicepro: ['What is my verification status?', 'Where is my payout?', 'Show my recent jobs', 'How do payouts work?', 'Talk to the support team'],
+};
+
+const notFound = () => Object.assign(new Error('Conversation not found'), { status: 404 });
+const ownerOf = (ctx) => ({ 'owner.kind': ctx.role, 'owner.id': ctx.sub });
+
+function messageView(m) {
+  return {
+    _id: m._id, role: m.role, kind: m.kind, text: m.text, redacted: Boolean(m.redacted),
+    sources: (m.sources || []).map((s) => ({ id: s.id, title: s.title })),
+    ticket: m.ticket?.id ? { id: m.ticket.id, reference: m.ticket.reference, reused: Boolean(m.ticket.reused) } : null,
+    retryable: Boolean(m.retryable), clientMessageId: m.clientMessageId || null, createdAt: m.createdAt,
+  };
+}
+
+async function conversationView(c) {
+  let ticket = null;
+  if (c.ticketId) {
+    const t = await require('../engagement/support-ticket.model').findById(c.ticketId).select('status').lean();
+    ticket = { id: c.ticketId, reference: escalation.ticketRef(c.ticketId), status: t?.status || null };
+  }
+  return {
+    _id: c._id, title: c.title, status: c.status, audience: c.audience,
+    handoff: { state: c.handoff?.state || 'none', category: c.handoff?.category || null },
+    ticket, messageCount: c.messageCount || 0, lastMessageAt: c.lastMessageAt, createdAt: c.createdAt,
+  };
+}
+
+function status(ctx) {
+  const audience = AUDIENCE[ctx.role];
+  // Off when switched off, without a model key, or when the AI limits cannot be enforced (limiter.js).
+  return { enabled: enabled() && limiterReady(), name: 'ZappyOne Assistant', isAI: true, disclosure: DISCLOSURE, suggestions: SUGGESTIONS[audience] || [] };
+}
+
+async function list(ctx) {
+  const rows = await Conversation.find(ownerOf(ctx)).sort({ lastMessageAt: -1 }).limit(30).lean();
+  return Promise.all(rows.map(conversationView));
+}
+
+async function create(ctx) {
+  const audience = AUDIENCE[ctx.role];
+  if (!audience) throw Object.assign(new Error('Forbidden'), { status: 403 });
+  const c = await Conversation.create({ owner: { kind: ctx.role, id: ctx.sub }, audience });
+  return conversationView(c.toObject());
+}
+
+async function load(ctx, id) {
+  if (!mongoose.isValidObjectId(id)) throw notFound();
+  const c = await Conversation.findOne({ _id: id, ...ownerOf(ctx) }).lean();
+  if (!c) throw notFound();
+  return c;
+}
+
+async function get(ctx, id) {
+  const c = await load(ctx, id);
+  const messages = await Message.find({ conversationId: c._id }).sort({ createdAt: 1 }).limit(200).lean();
+  return { conversation: await conversationView(c), messages: messages.map(messageView) };
+}
+
+/** A retried send (same clientMessageId) returns what the first one produced, and costs no model turn. */
+async function replay(conv, userMsg) {
+  const answer = await Message.findOne({ conversationId: conv._id, replyTo: userMsg._id }).lean();
+  return { userMessage: messageView(userMsg), assistantMessage: answer ? messageView(answer) : null, pending: !answer, replayed: true };
+}
+
+const BUSY = () => Object.assign(new Error('Still answering your last message. One moment.'), { status: 409, code: 'ASSISTANT_BUSY' });
+
+/**
+ * One message, in this order, so that only a real model call is ever counted:
+ *   1. a retry of a message already received is answered from the database
+ *   2. the conversation lock (a refused, busy request costs nothing)
+ *   3. decide whether the model will be called (not for a handed-over
+ *      conversation, a safety/"talk to a person" triage, or a switched-off assistant)
+ *   4. only then reserve a turn: fails closed (limiter.js) before anything is saved
+ *   5. save, answer, save; the lock is released on every path
+ */
+async function send(ctx, id, { text, clientMessageId = null }) {
+  const conv = await load(ctx, id);
+  if (clientMessageId) {
+    const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
+    if (prior) return { ...(await replay(conv, prior)), conversation: await conversationView(conv) };
+  }
+  if (conv.status === 'closed') throw Object.assign(new Error('This conversation is closed. Start a new one.'), { status: 409, code: 'CONVERSATION_CLOSED' });
+
+  const now = new Date();
+  const locked = await Conversation.findOneAndUpdate(
+    { _id: conv._id, ...ownerOf(ctx), $or: [{ busyUntil: null }, { busyUntil: { $lt: now } }] },
+    { $set: { busyUntil: new Date(now.getTime() + LOCK_MS) } },
+    { new: true },
+  ).lean();
+  if (!locked) throw BUSY();
+
+  try {
+    // The same message may have landed while we waited for the lock (two taps, one id).
+    if (clientMessageId) {
+      const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
+      if (prior) return { ...(await replay(conv, prior)), conversation: await conversationView(locked) };
+    }
+
+    const clean = redact(text);
+    const handedOver = locked.handoff?.state === 'human_active';
+    const callsModel = !handedOver && enabled() && !triage(clean.text, ctx);
+    // No model call without a reservation; a retry of the same message reuses its reservation.
+    if (callsModel) await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
+
+    let userMsg;
+    try {
+      userMsg = await Message.create({
+        conversationId: conv._id, owner: conv.owner, role: 'user', kind: 'text',
+        text: clean.text, redacted: clean.redacted, clientMessageId,
+      });
+    } catch (e) {
+      if (e?.code === 11000 && clientMessageId) {
+        const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
+        return { ...(await replay(conv, prior)), conversation: await conversationView(locked) };
+      }
+      throw e;
+    }
+
+    let result;
+    if (handedOver) {
+      const ticket = await escalation.forwardToTicket(ctx, locked, clean.text);
+      result = ticket
+        ? { kind: 'notice', text: `A ZappyOne team member is handling this. Your message was added to ticket ${escalation.ticketRef(ticket._id)}.`, sources: [], toolsUsed: [], ticket: { id: ticket._id, reference: escalation.ticketRef(ticket._id), reused: true } }
+        : { kind: 'notice', text: 'A ZappyOne team member is handling this. Please reply in your ticket under Help & Support.', sources: [], toolsUsed: [] };
+    } else {
+      const history = (await Message.find({ conversationId: conv._id, _id: { $ne: userMsg._id }, kind: { $in: HISTORY_KINDS } })
+        .sort({ createdAt: -1 }).limit(10).select('role text').lean()).reverse();
+      const ticketRef = locked.handoff?.state === 'ticket_open' && locked.ticketId ? escalation.ticketRef(locked.ticketId) : null;
+      result = await answerTurn({ ctx, text: clean.text, history, ticketRef, audience: locked.audience });
+    }
+
+    const answer = await Message.create({
+      conversationId: conv._id, owner: conv.owner, role: 'assistant', kind: result.kind, text: result.text,
+      sources: result.sources || [], toolsUsed: result.toolsUsed || [], retryable: Boolean(result.retryable),
+      model: result.model || null, latencyMs: result.latencyMs ?? null, replyTo: userMsg._id,
+      ...(result.ticket ? { ticket: result.ticket } : {}),
+    });
+
+    const set = { lastMessageAt: new Date() };
+    if (!locked.messageCount) set.title = clean.text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New conversation';
+    // Remember the suggested handover so "Raise a ticket" files it under the right topic.
+    if (result.kind === 'escalation_offer' && result.handoff && ['none', 'offered'].includes(locked.handoff?.state || 'none')) {
+      Object.assign(set, {
+        'handoff.state': 'offered', 'handoff.category': result.handoff.category || 'other',
+        'handoff.summary': result.handoff.summary ? String(result.handoff.summary).slice(0, 200) : null,
+        'handoff.priority': result.handoff.priority || 'normal', 'handoff.at': new Date(),
+      });
+    }
+    const updated = await Conversation.findOneAndUpdate({ _id: conv._id }, { $set: set, $inc: { messageCount: 2 } }, { new: true }).lean();
+    return { userMessage: messageView(userMsg), assistantMessage: messageView(answer), conversation: await conversationView({ ...updated, busyUntil: null }), pending: false };
+  } catch (e) {
+    if (!(e?.status >= 400 && e.status < 500) && e?.code !== 'AI_LIMITER_UNAVAILABLE') logger.warn({ err: e.name, code: e.code }, '[ai-support] send failed');
+    throw e;
+  } finally {
+    // Every path frees the conversation for the next message, and only this request's own lock.
+    await Conversation.updateOne({ _id: conv._id, busyUntil: locked.busyUntil }, { $set: { busyUntil: null } }).catch(() => {});
+  }
+}
+
+async function escalate(ctx, id, body) {
+  if (!mongoose.isValidObjectId(id)) throw notFound();
+  const { ticket, reused, message } = await escalation.escalate(ctx, id, body);
+  const conv = await load(ctx, id);
+  return {
+    ticket: { id: ticket._id, reference: escalation.ticketRef(ticket._id), status: ticket.status, reused },
+    message: messageView(message),
+    conversation: await conversationView(conv),
+  };
+}
+
+/**
+ * Admin (support area): the assistant conversations behind ONE support ticket.
+ * Reached only through a ticket, so a conversation never handed to the team
+ * cannot be read by anyone, and an agent cannot browse conversations by id.
+ * Returns the conversation that opened the ticket and any later ones whose
+ * handover was added to it. Names and phones stay on the ticket, not here.
+ */
+async function adminForTicket(ticketId) {
+  if (!mongoose.isValidObjectId(ticketId)) throw notFound();
+  const SupportTicket = require('../engagement/support-ticket.model');
+  const ticket = await SupportTicket.findById(ticketId).select('aiConversationId raisedBy').lean();
+  if (!ticket) throw Object.assign(new Error('Ticket not found'), { status: 404 });
+  const or = [{ ticketId: ticket._id }];
+  if (ticket.aiConversationId) or.push({ _id: ticket.aiConversationId });
+  // Only the ticket raiser's own conversations, even if a link were ever wrong.
+  const convs = await Conversation.find({ $or: or, 'owner.kind': ticket.raisedBy.kind, 'owner.id': ticket.raisedBy.id })
+    .sort({ createdAt: 1 }).limit(10).lean();
+  return {
+    ticketId: ticket._id,
+    conversations: await Promise.all(convs.map(async (c) => {
+      const messages = await Message.find({ conversationId: c._id }).sort({ createdAt: 1 }).limit(500).lean();
+      return {
+        conversation: { ...(await conversationView(c)), owner: { kind: c.owner.kind } },
+        messages: messages.map((m) => ({ ...messageView(m), toolsUsed: m.toolsUsed || [], model: m.model || null, latencyMs: m.latencyMs ?? null })),
+      };
+    })),
+  };
+}
+
+module.exports = { status, list, create, get, send, escalate, adminForTicket, AUDIENCE, DISCLOSURE, SUGGESTIONS };

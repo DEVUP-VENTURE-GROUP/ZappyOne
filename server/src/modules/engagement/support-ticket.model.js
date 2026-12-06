@@ -26,6 +26,11 @@ const ticketSchema = new mongoose.Schema(
 
     orderId: { type: mongoose.Schema.Types.ObjectId, ref: 'Order' },
 
+    // Where it was raised: the support form, or a handover from the AI assistant
+    // (ai-support), whose conversation the team can read from the ticket.
+    source: { type: String, enum: ['app', 'ai_assistant'], default: 'app' },
+    aiConversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiSupportConversation', default: null, index: true },
+
     status: {
       type: String,
       enum: ['open', 'in_progress', 'waiting_user', 'resolved', 'closed'],

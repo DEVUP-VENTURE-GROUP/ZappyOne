@@ -20,7 +20,7 @@ export const TAG_TYPES = ['AdminTodo', 'WorkerBusy', 'JobOffers', 'ProviderMenu'
     'RepairCatalog', 'RepairConfig', 'RepairPricing', 'RepairRequests', 'RepairBookings', 'RepairProvider', 'MyAssets',
     'HelpingConfig', 'HelpingTasks', 'HelpingAvailable', 'AdminHelpingTasks',
     'PetCatalog', 'MyPets', 'PetBookings', 'PetAvailable', 'PetRecurring', 'AdminPetBookings', 'AdminPetPricing', 'AdminPetCapabilities',
-    'RepairIdentification', 'Onboarding', 'AdminBookings', 'ErrorIssues', 'Surge', 'IdCheck', 'WorkerHours', 'AutoAccept', 'Seasons', 'Workforce', 'WorkforceAdmin', 'Repeats', 'ShopPayouts', 'AppReleases'];
+    'RepairIdentification', 'Onboarding', 'AdminBookings', 'ErrorIssues', 'Surge', 'IdCheck', 'WorkerHours', 'AutoAccept', 'Seasons', 'Workforce', 'WorkforceAdmin', 'Repeats', 'ShopPayouts', 'AppReleases', 'AiSupport'];
 
 /**
  * The finished API these endpoints live in, for the optimistic cache patches
@@ -363,6 +363,27 @@ export function endpoints(b, { adminApiPath }) {
     addTicketMessage: b.mutation({
       query: ({ id, text }) => ({ url: `/support/${id}/messages`, method: 'POST', body: { text } }),
       invalidatesTags: (r, e, a) => [{ type: 'UserTickets', id: a.id }],
+    }),
+    // ZappyOne Assistant, the AI help chat for customers and pros (server ai-support/).
+    // A handover opens a normal support ticket, so it shows in My tickets too.
+    aiSupportStatus: b.query({ query: () => '/ai-support/status' }),
+    aiSupportConversations: b.query({ query: () => '/ai-support/conversations', providesTags: ['AiSupport'] }),
+    aiSupportConversation: b.query({
+      query: (id) => `/ai-support/conversations/${id}`,
+      providesTags: (r, e, id) => [{ type: 'AiSupport', id }],
+    }),
+    startAiSupportConversation: b.mutation({
+      query: () => ({ url: '/ai-support/conversations', method: 'POST', body: {} }),
+      invalidatesTags: ['AiSupport'],
+    }),
+    // The screen shows the reply from the response itself; the list refreshes for the new title.
+    sendAiSupportMessage: b.mutation({
+      query: ({ id, text, clientMessageId }) => ({ url: `/ai-support/conversations/${id}/messages`, method: 'POST', body: { text, clientMessageId } }),
+      invalidatesTags: ['AiSupport'],
+    }),
+    escalateAiSupport: b.mutation({
+      query: ({ id, category, note }) => ({ url: `/ai-support/conversations/${id}/escalate`, method: 'POST', body: { category, note } }),
+      invalidatesTags: (r, e, a) => ['AiSupport', { type: 'AiSupport', id: a.id }, 'UserTickets'],
     }),
     saveRecentLocation: b.mutation({
       query: (body) => ({ url: '/users/recent-location', method: 'POST', body }),
@@ -1069,6 +1090,8 @@ export function endpoints(b, { adminApiPath }) {
       }),
       providesTags: ['SupportTickets'],
     }),
+    // The assistant conversations behind one support ticket (support area); never by conversation id.
+    adminAiSupportConversation: b.query({ query: (ticketId) => adminApiPath(`/support/ai/tickets/${ticketId}/conversations`) }),
     adminReplyTicket: b.mutation({
       query: ({ id, ...body }) => ({ url: adminApiPath(`/support/${id}/reply`), method: 'POST', body }),
       invalidatesTags: ['SupportTickets'],

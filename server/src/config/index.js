@@ -88,6 +88,13 @@ const schema = Joi.object({
   OPENROUTER_API_KEY:        Joi.string().default(''),   // empty → Lens disabled (503)
   // Text models for admin analysis, tried in order; free ones by default (comma-separated).
   AI_TEXT_MODELS:            Joi.string().default('nvidia/nemotron-3-super-120b-a12b:free,openrouter/free'),
+  // ZappyOne Assistant (ai-support): the AI help chat for customers and pros. Uses OPENROUTER_API_KEY.
+  AI_SUPPORT_ENABLED:        Joi.boolean().truthy('1').falsy('0').default(true),     // kill switch; false → the chat says it is unavailable and offers a ticket
+  AI_SUPPORT_MODELS:         Joi.string().allow('').default(''),                     // comma-separated OpenRouter slugs, tried in order; empty → AI_TEXT_MODELS
+  AI_SUPPORT_TURN_BUDGET_MS: Joi.number().min(3000).max(28000).default(18000),       // whole answer, all model calls (app requests time out at 20 s)
+  AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
+  AI_SUPPORT_DAILY_LIMIT:    Joi.number().min(1).default(150),                       // model turns per account per day (India date)
+  AI_SUPPORT_PER_MINUTE:     Joi.number().min(1).default(12),                        // model turns per account per minute
   LENS_MODEL_FAST:           Joi.string().default('google/gemini-2.5-flash'),       // cheap first-pass vision (OpenRouter slug)
   LENS_MODEL_SMART:          Joi.string().default('anthropic/claude-sonnet-4.6'),   // escalation for ambiguous scans
   LENS_CONFIDENCE_THRESHOLD: Joi.number().min(0).max(1).default(0.7),               // below → escalate to smart model
@@ -187,6 +194,14 @@ module.exports = {
   ai: {
     apiKey: env.OPENROUTER_API_KEY,
     textModels: env.AI_TEXT_MODELS.split(',').map((m) => m.trim()).filter(Boolean),
+  },
+  aiSupport: {
+    enabled:      env.AI_SUPPORT_ENABLED,
+    models:       (env.AI_SUPPORT_MODELS || env.AI_TEXT_MODELS).split(',').map((m) => m.trim()).filter(Boolean),
+    turnBudgetMs: env.AI_SUPPORT_TURN_BUDGET_MS,
+    maxTokens:    env.AI_SUPPORT_MAX_TOKENS,
+    dailyLimit:   env.AI_SUPPORT_DAILY_LIMIT,
+    perMinute:    env.AI_SUPPORT_PER_MINUTE,
   },
   lens: {
     apiKey:              env.OPENROUTER_API_KEY,
