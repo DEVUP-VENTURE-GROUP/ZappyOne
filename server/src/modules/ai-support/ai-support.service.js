@@ -19,9 +19,12 @@ const LOCK_MS = 30_000;
 const HISTORY_KINDS = ['text', 'answer', 'clarify', 'escalation_offer'];
 
 const DISCLOSURE = 'I\'m the ZappyOne Assistant, an AI. I can explain how ZappyOne works, check your own bookings and tickets, and raise a ticket with the human team. I can\'t issue refunds, change payouts or make account decisions. Please don\'t share Aadhaar, card, bank details or OTPs here.';
+// Per role, so a suggestion only offers what that role's tools can look up (payouts are a pro's alone; tools.js).
 const SUGGESTIONS = {
-  customer: ['Where is my booking?', 'How do refunds work?', 'How do I cancel a booking?', 'Is my repair covered by warranty?', 'Talk to the support team'],
-  servicepro: ['What is my verification status?', 'Where is my payout?', 'Show my recent jobs', 'How do payouts work?', 'Talk to the support team'],
+  user: ['Where is my booking?', 'How do refunds work?', 'How do I cancel a booking?', 'Is my repair covered by warranty?', 'Talk to the support team'],
+  worker: ['What is my verification status?', 'Where is my payout?', 'Show my recent jobs', 'How do payouts work?', 'Talk to the support team'],
+  shop: ['What is my verification status?', 'Show my recent jobs', 'Show my support tickets', 'Talk to the support team'],
+  event_partner: ['What is my verification status?', 'Show my recent bookings', 'Show my support tickets', 'Talk to the support team'],
 };
 
 const notFound = () => Object.assign(new Error('Conversation not found'), { status: 404 });
@@ -50,9 +53,8 @@ async function conversationView(c) {
 }
 
 function status(ctx) {
-  const audience = AUDIENCE[ctx.role];
   // Off when switched off, without a model key, or when the AI limits cannot be enforced (limiter.js).
-  return { enabled: enabled() && limiterReady(), name: 'ZappyOne Assistant', isAI: true, disclosure: DISCLOSURE, suggestions: SUGGESTIONS[audience] || [] };
+  return { enabled: enabled() && limiterReady(), name: 'ZappyOne Assistant', isAI: true, disclosure: DISCLOSURE, suggestions: SUGGESTIONS[ctx.role] || [] };
 }
 
 async function list(ctx) {

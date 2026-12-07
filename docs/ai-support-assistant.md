@@ -64,13 +64,13 @@ The token decides who is asking. No endpoint accepts an account id.
 
 | Method and path | Who | Notes |
 |---|---|---|
-| `GET /api/ai-support/status` | user, worker, shop, event_partner | `{ enabled, name, isAI: true, disclosure, suggestions[] }`. Suggestions depend on the audience. |
+| `GET /api/ai-support/status` | user, worker, shop, event_partner | `{ enabled, name, isAI: true, disclosure, suggestions[] }`. Suggestions depend on the role, and offer only what that role's tools can look up (no payout suggestion for shops or event partners). |
 | `GET /api/ai-support/conversations` | same | The caller's own conversations, latest 30. |
 | `POST /api/ai-support/conversations` | same | Creates an empty conversation. The audience comes from the role. |
 | `GET /api/ai-support/conversations/:id` | owner only | `{ conversation, messages[] }`. Anyone else gets 404. |
 | `POST /api/ai-support/conversations/:id/messages` | owner only | Body `{ text (1–1000), clientMessageId? }`. Returns `{ userMessage, assistantMessage, conversation, pending, replayed? }`. Errors: 409 `ASSISTANT_BUSY` while another turn runs; 429 `AI_RATE_LIMITED` (with `retryAfterMs`) over the per-minute cap; 429 `AI_DAILY_LIMIT` over the daily cap; 503 `AI_LIMITER_UNAVAILABLE` when the limiter's Redis is down, failing or slow. See [Generation limits](#generation-limits). |
 | `POST /api/ai-support/conversations/:id/escalate` | owner only | Body `{ category?, note? }`. Returns 201 `{ ticket: { id, reference, status, reused }, message, conversation }`, or 409 `ALREADY_ESCALATING` on a concurrent tap. Never depends on the AI limiter: it works with Redis down. Has its own shared limiter (12 per minute, `aisupesc`), which, like every app-wide limiter, lets requests through if Redis is down. |
-| `GET /api/<admin-slug>/support/ai/tickets/:ticketId/conversations` | admin with the `support` area | `{ ticketId, conversations: [{ conversation, messages[] }] }`, with tool names, model and latency per message. Scoped to a ticket: only conversations linked to that ticket **and** owned by the person who raised it. A conversation never handed over cannot be read. Unknown or bad ticket id → 404; a form ticket → `conversations: []`. Every read writes an admin audit entry `admin.ai_conversation_read`. It sits behind the existing admin guard (origin check, admin token, `adminAccess()`). Roles with `support`: super_admin, ops, support, city_manager. |
+| `GET /api/<admin-slug>/support/ai/tickets/:ticketId/conversations` | admin with the `support` area | `{ ticketId, conversations: [{ conversation, messages[] }] }`, with tool names, model and latency per message. Scoped to a ticket: only conversations linked to that ticket **and** owned by the person who raised it. A conversation never handed over cannot be read. Unknown or bad ticket id → 404; a form ticket → `conversations: []`. Every read writes an admin audit entry `admin.ai_conversation_read`; if that entry cannot be written, the read is refused with 503 `AUDIT_UNAVAILABLE` and no transcript. It sits behind the existing admin guard (origin check, admin token, `adminAccess()`). Roles with `support`: super_admin, ops, support, city_manager. |
 
 Reply `kind` values: `answer`, `clarify`, `escalation_offer` (the app shows "Raise a ticket"), `ticket`, `unavailable` (with `retryable`), `notice`.
 
@@ -174,7 +174,7 @@ The app shows the 503 and the daily-limit 429 as a notice with a "Raise a ticket
 - **Late script:** `CLIENT PAUSE ... WRITE` makes the server hold the script past the 1.5 s timeout. The 503 arrives first, the script lands afterwards, and the retry is not charged again, even with an early retry while Redis is still stalled.
 - **Redis stopped:** the server process is killed mid-request. The result is a 503 with no model call; status turns off; the safety reply and `/escalate` keep working; when Redis comes back the client reconnects and messages work again.
 
-It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). CI has none, so there the suite is skipped with a warning. Set `AI_SUPPORT_REDIS_IT=required` to make a missing binary fail instead.
+It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). Without it the suite is skipped with a warning; `AI_SUPPORT_REDIS_IT=required` makes a missing binary fail instead. In CI, the `server-redis-it` job in `.github/workflows/ci.yml` installs the binary (with the system service stopped) and runs this suite with `AI_SUPPORT_REDIS_IT=required`. The main `server` job has no binary, so the suite skips there.
 
 With a real `ready` Redis, the app-wide `rate-limit-redis` limiter also switches on. This is existing behaviour and unchanged.
 
@@ -195,7 +195,7 @@ No real OpenRouter call has been made. One single-request check is needed before
 All changes are additive. No migration is needed, and nothing was run against any database.
 
 - `SupportTicket`: new optional `source` (`'app'`, the default, or `'ai_assistant'`) and `aiConversationId`, which is indexed. Existing tickets read as `source: 'app'`.
-- New collections `aisupportconversations` and `aisupportmessages`. Mongoose creates their indexes on first use; where `autoIndex` is off, run `bootstrap:indexes`.
+- New collections `aisupportconversations` and `aisupportmessages`. Mongoose builds their indexes at startup (`autoIndex` is on, the default). The unique partial index on `clientMessageId` is what makes concurrent retries of one message safe, so it must exist in every environment. `bootstrap:indexes` (`scripts/create-indexes.js`) does **not** cover these collections or `SupportTicket`; if `autoIndex` is ever switched off, add them there first.
 
 ## Tests
 
@@ -208,8 +208,8 @@ npx jest tests/ai-support-provider.test.js tests/ai-support-safety.test.js tests
 | Suite | Tests | What is real and what is mocked |
 |---|---|---|
 | `ai-support-provider.test.js` | 14 | Real provider and breaker code; `fetch` is mocked. No OpenRouter call. Covers fallback, the json → plain retry, timeout, the per-call deadline clamp, an invalid, unfunded or forbidden key (401, 402, 403: one call, no retry, breaker closed), an empty reply, a missing key, and the breaker opening on 5xx but not on 429. |
-| `ai-support-safety.test.js` | 38 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. |
-| `ai-support-api.test.js` | 30 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, admin reply on an AI ticket, and a 120-message transcript. |
+| `ai-support-safety.test.js` | 39 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. |
+| `ai-support-api.test.js` | 31 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, a read refused when its audit entry cannot be written, admin reply on an AI ticket, and a 120-message transcript. |
 | `ai-support-limiter.test.js` | 25 | Real app and MongoDB; the model is mocked. Redis is the in-process mock, which runs the Lua script and stands in for a connected client through `limiter.deps.isReady`. Covers every script failure mode, a hang, the caps with refusals counting nothing, retries, a late script in either order, concurrency and lock release. |
 | `ai-support-redis.integration.test.js` | 12 | The limiter against a real, isolated local `redis-server` (see [Real Redis](#real-redis)). |
 

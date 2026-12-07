@@ -95,6 +95,15 @@ describe('triage', () => {
       expect(triage(human[0], { role: 'user' })).toMatchObject({ type: 'escalate' });
     }
   });
+  test('a role is never offered a payout suggestion it has no payout lookup for', () => {
+    const { SUGGESTIONS } = require('../src/modules/ai-support/ai-support.service');
+    const { toolsFor } = require('../src/modules/ai-support/tools');
+    expect(Object.keys(SUGGESTIONS).sort()).toEqual(['event_partner', 'shop', 'user', 'worker']);
+    for (const [role, list] of Object.entries(SUGGESTIONS)) {
+      const canLookUp = toolsFor(role).some((t) => t.name === 'get_my_payouts');
+      expect(list.some((s) => /payout/i.test(s))).toBe(canLookUp);
+    }
+  });
   test('an ordinary question goes to the model', () => {
     expect(triage('how do refunds work?', { role: 'user' })).toBeNull();
   });

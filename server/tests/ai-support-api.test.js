@@ -477,6 +477,42 @@ describe('handover to the support team', () => {
     expect((await SupportTicket.findById(e.body.ticket.id).lean()).status).toBe('in_progress');
   });
 
+  test('no audit entry, no transcript: a read that cannot be recorded is refused', async () => {
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    const e = await request(app).post(`/api/ai-support/conversations/${id}/escalate`).set(h).send({ category: 'other' });
+    const supportTok = await adminToken('support');
+    const support = { Authorization: `Bearer ${supportTok}` };
+    const AuditLog = require('../src/modules/admin/audit-log.model');
+    const spy = jest.spyOn(AuditLog, 'create').mockRejectedValueOnce(new Error('audit store down'));
+    try {
+      const r = await request(app).get(`/api/test-admin/support/ai/tickets/${e.body.ticket.id}/conversations`).set(support);
+      expect(r.status).toBe(503);
+      expect(r.body.code).toBe('AUDIT_UNAVAILABLE');
+      expect(r.body.conversations).toBeUndefined();
+      expect(JSON.stringify(r.body)).not.toContain(id);
+    } finally { spy.mockRestore(); }
+    // With the audit store back, the same read works and is recorded once.
+    const ok = await request(app).get(`/api/test-admin/support/ai/tickets/${e.body.ticket.id}/conversations`).set(support);
+    expect(ok.status).toBe(200);
+    expect(ok.body.conversations).toHaveLength(1);
+    expect(await AuditLog.countDocuments({ action: 'admin.ai_conversation_read', 'target.id': e.body.ticket.id })).toBe(1);
+    // The entry has the shape every admin audit entry has (audit.service): the reading admin, the action, the ticket.
+    const entry = await AuditLog.findOne({ action: 'admin.ai_conversation_read', 'target.id': e.body.ticket.id }).lean();
+    const adminId = require('jsonwebtoken').decode(supportTok).sub;
+    expect(entry.actor).toMatchObject({ kind: 'admin', email: expect.stringContaining('@test.local') });
+    expect(String(entry.actor.id)).toBe(String(adminId));
+    expect(entry.target.kind).toBe('ticket');
+    expect(entry.after).toEqual({ conversations: 1 });
+    expect(entry.at).toBeInstanceOf(Date);
+    // A refused admin and an unknown ticket leave no read entry.
+    const marketing = await request(app).get(`/api/test-admin/support/ai/tickets/${e.body.ticket.id}/conversations`).set({ Authorization: `Bearer ${await adminToken('marketing')}` });
+    expect(marketing.status).toBe(403);
+    expect(marketing.body.conversations).toBeUndefined();
+    expect((await request(app).get(`/api/test-admin/support/ai/tickets/${new mongoose.Types.ObjectId()}/conversations`).set(support)).status).toBe(404);
+    expect(await AuditLog.countDocuments({ action: 'admin.ai_conversation_read', 'target.id': e.body.ticket.id })).toBe(1);
+  });
+
   test('a long conversation comes back whole and in order', async () => {
     const c = await customer(); const h = auth(c._id);
     const id = await startChat(h);
