@@ -11,15 +11,16 @@ const CODES = ['hi', 'te', 'ta', 'mr', 'bn'];
 const VIRTUAL = 'virtual:zappy-locales';
 const RESOLVED = '\0' + VIRTUAL;
 
-// translations.js is shared with the mobile apps, so it stays a plain file;
-// its table is read the same way tools/check-i18n.mjs reads it.
-function readTable() {
-  const src = fs.readFileSync(path.join(I18N_DIR, 'translations.js'), 'utf8').replace(/^export /gm, '');
-  return new Function(`${src}\nreturn translations;`)();
+// translations.js is shared with the mobile apps, so it stays a plain .js file that Node
+// would read as CommonJS. Load its text as an in-memory ES module instead.
+async function readTable() {
+  const text = fs.readFileSync(path.join(I18N_DIR, 'translations.js'), 'utf8');
+  const mod = await import('data:text/javascript;base64,' + Buffer.from(text).toString('base64'));
+  return mod.translations;
 }
 
-function buildFiles() {
-  const table = readTable();
+async function buildFiles() {
+  const table = await readTable();
   const json = {};
   for (const code of CODES) {
     const own = JSON.parse(fs.readFileSync(path.join(I18N_DIR, 'locales', `${code}.json`), 'utf8'));
@@ -38,10 +39,10 @@ export function zappyLocales({ surface = '' } = {}) {
     name: 'zappy-locales',
     configResolved(config) { base = config.base || '/'; },
     resolveId(id) { return id === VIRTUAL ? RESOLVED : null; },
-    load(id) {
+    async load(id) {
       if (id !== RESOLVED) return null;
       if (!active) return "export default () => '';";
-      built = buildFiles();
+      built = await buildFiles();
       return `export default (c) => ${JSON.stringify(base + 'locales/')} + c + ${JSON.stringify('.' + built.hash + '.json')};`;
     },
     configureServer(server) {
