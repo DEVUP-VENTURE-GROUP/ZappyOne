@@ -8,11 +8,11 @@ const STORAGE_KEY = 'zappyLang';
 // Service Pro text is split into one file per language and loaded only when that language is
 // chosen. Outside the Service Pro build the table is empty, so no other app ships these files.
 const loaders = import.meta.env.VITE_CLIENT_SURFACE === 'servicepro' ? {
-  hi: () => import('./locales/hi'),
-  te: () => import('./locales/te'),
-  ta: () => import('./locales/ta'),
-  mr: () => import('./locales/mr'),
-  bn: () => import('./locales/bn'),
+  hi: () => import('./locales/hi.json?url'),
+  te: () => import('./locales/te.json?url'),
+  ta: () => import('./locales/ta.json?url'),
+  mr: () => import('./locales/mr.json?url'),
+  bn: () => import('./locales/bn.json?url'),
 } : {};
 
 export function I18nProvider({ children }) {
@@ -30,12 +30,16 @@ export function I18nProvider({ children }) {
     const load = loaders[lang];
     if (!load) return undefined;
     let live = true;
-    load().then((m) => {
-      if (!live) return;
-      spLoaded.lang = lang;
-      spLoaded.dict = m.default;
-      setLoaded({ lang, dict: m.default });
-    }).catch(() => { /* keep English */ });
+    load()
+        .then((m) => fetch(m.default))
+        .then((r) => { if (!r.ok) throw new Error('locale'); return r.json(); })
+        .then((dict) => {
+          if (!live) return;
+          spLoaded.lang = lang;
+          spLoaded.dict = dict;
+          setLoaded({ lang, dict });
+        })
+        .catch(() => { /* keep English */ });
     return () => { live = false; };
   }, [lang]);
 

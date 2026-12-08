@@ -42,10 +42,10 @@ function loadDictionary() {
   new Function('box', `${src}\nbox.translations = translations; box.LANGUAGES = LANGUAGES;`)(box);
   // Service Pro text lives in on-demand locale files; merge them over the base dictionary.
   for (const code of Object.keys(box.translations)) {
-    const lf = path.join(ROOT, 'shared/src/i18n/locales', code + '.js');
+    const lf = path.join(ROOT, 'shared/src/i18n/locales', code + '.json');
     if (!fs.existsSync(lf)) continue;
     const out = {};
-    new Function('box', fs.readFileSync(lf, 'utf8').replace('export default', 'box.d ='))(out);
+    out.d = JSON.parse(fs.readFileSync(lf, 'utf8'));
     box.translations[code] = { ...box.translations[code], ...out.d };
   }
   return box;
