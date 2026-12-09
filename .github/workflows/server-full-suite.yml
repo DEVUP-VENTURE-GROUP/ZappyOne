@@ -1,0 +1,67 @@
+name: Server · full suite
+
+# The complete server Jest suite on a GitHub runner, for branches the main CI does not
+# cover on push (it runs on main and on pull requests). A developer laptop under memory
+# pressure cannot run all ~270 suites reliably; this can. Report only: no deploy, no
+# secrets, nothing written anywhere but the uploaded results.
+#
+# Runs on every push to ashhtech that touches server/, and on demand
+# (Actions → "Server · full suite" → Run workflow, any branch).
+on:
+  push:
+    branches: [ashhtech]
+    paths: ['server/**', '.github/workflows/server-full-suite.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: server-full-suite-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  jest:
+    name: Server · every suite (report)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - name: Jest, every suite, in-memory Mongo and Redis (no services, no keys)
+        # The same command as `npm test`, plus a JSON file of every result. tests/no-live-keys.js
+        # blanks every provider key, so no suite can reach a paid service.
+        run: npx jest --detectOpenHandles --forceExit --json --outputFile=jest-results.json
+      - name: Summary
+        if: always()
+        run: |
+          node -e "
+            const r = require('./jest-results.json');
+            const lines = [
+              '### Server full suite',
+              '',
+              '| | suites | tests |', '|---|---|---|',
+              '| passed | ' + r.numPassedTestSuites + ' | ' + r.numPassedTests + ' |',
+              '| failed | ' + r.numFailedTestSuites + ' | ' + r.numFailedTests + ' |',
+              '| skipped/pending | ' + r.numPendingTestSuites + ' | ' + r.numPendingTests + ' |',
+              '| total | ' + r.numTotalTestSuites + ' | ' + r.numTotalTests + ' |',
+              '',
+              ...r.testResults.filter((t) => t.status !== 'passed').map((t) => '- FAILED ' + t.name.replace(/.*\/server\//, '')),
+            ];
+            require('fs').appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+          " || echo "No results file: Jest did not finish."
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: server-jest-results
+          path: server/jest-results.json
+          if-no-files-found: warn
+          retention-days: 14
