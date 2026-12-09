@@ -89,9 +89,11 @@ const schema = Joi.object({
   // Text models for admin analysis, tried in order; free ones by default (comma-separated).
   AI_TEXT_MODELS:            Joi.string().default('nvidia/nemotron-3-super-120b-a12b:free,openrouter/free'),
   // ZappyOne Assistant (ai-support): the AI help chat for customers and pros. Uses OPENROUTER_API_KEY.
-  // Kill switch; false → the chat says it is unavailable and offers a ticket. Unset: OFF in production
+  // Kill switch; false → the chat says it is unavailable and offers a ticket. Unset or empty: OFF in production
   // (NODE_ENV=production) until someone sets it to true on purpose; on elsewhere (development, test).
-  AI_SUPPORT_ENABLED:        Joi.boolean().truthy('1').falsy('0').optional(),
+  // Only true/1 switch it on. Any other value (yes, on, a typo) means OFF and is flagged (aiSupportSwitch below):
+  // a mistake can neither switch the AI on nor stop the API from starting.
+  AI_SUPPORT_ENABLED:        Joi.string().trim().lowercase().allow('').optional(),
   AI_SUPPORT_MODELS:         Joi.string().allow('').default(''),                     // comma-separated OpenRouter slugs, tried in order; empty → AI_TEXT_MODELS
   AI_SUPPORT_TURN_BUDGET_MS: Joi.number().min(3000).max(28000).default(18000),       // whole answer, all model calls (app requests time out at 20 s)
   AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
@@ -122,6 +124,15 @@ if (error) {
   console.error('Invalid env config:', error.message);
   process.exit(1);
 }
+
+/** AI_SUPPORT_ENABLED: { enabled, invalid }. Unset/empty → the default; true/1 on; false/0 off; anything else off. */
+function aiSupportSwitch(raw, nodeEnv) {
+  if (raw === undefined || raw === '') return { enabled: nodeEnv !== 'production', invalid: false };
+  if (raw === 'true' || raw === '1') return { enabled: true, invalid: false };
+  if (raw === 'false' || raw === '0') return { enabled: false, invalid: false };
+  return { enabled: false, invalid: true };
+}
+const aiSwitch = aiSupportSwitch(env.AI_SUPPORT_ENABLED, env.NODE_ENV);
 
 module.exports = {
   env: env.NODE_ENV,
@@ -198,7 +209,8 @@ module.exports = {
     textModels: env.AI_TEXT_MODELS.split(',').map((m) => m.trim()).filter(Boolean),
   },
   aiSupport: {
-    enabled:      env.AI_SUPPORT_ENABLED ?? env.NODE_ENV !== 'production',
+    enabled:      aiSwitch.enabled,
+    switchInvalid: aiSwitch.invalid, // AI_SUPPORT_ENABLED had a value that is not true/false/1/0: the assistant is off
     models:       (env.AI_SUPPORT_MODELS || env.AI_TEXT_MODELS).split(',').map((m) => m.trim()).filter(Boolean),
     turnBudgetMs: env.AI_SUPPORT_TURN_BUDGET_MS,
     maxTokens:    env.AI_SUPPORT_MAX_TOKENS,

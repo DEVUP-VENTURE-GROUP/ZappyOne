@@ -205,6 +205,28 @@ describe('production keeps the assistant off until it is switched on on purpose'
     expect(enabledWith({ NODE_ENV: 'test', AI_SUPPORT_ENABLED: undefined })).toBe(true);
     expect(enabledWith({ NODE_ENV: 'development', AI_SUPPORT_ENABLED: '0' })).toBe(false);
   });
+  test('a value that is not true/false/1/0 means off and is flagged, never on, and never stops the API from starting', () => {
+    const exit = jest.spyOn(process, 'exit').mockImplementation(() => { throw new Error('process.exit called'); });
+    try {
+      for (const v of ['yes', 'on', 'enabled', 'ture', '2']) {
+        for (const nodeEnv of ['production', 'development']) {
+          expect([v, nodeEnv, enabledWith({ NODE_ENV: nodeEnv, AI_SUPPORT_ENABLED: v })]).toEqual([v, nodeEnv, false]);
+        }
+      }
+      expect(exit).not.toHaveBeenCalled();
+    } finally { exit.mockRestore(); }
+    let cfg;
+    const before = process.env.AI_SUPPORT_ENABLED;
+    process.env.AI_SUPPORT_ENABLED = 'yes';
+    try { jest.isolateModules(() => { cfg = require('../src/config'); }); } finally { if (before === undefined) delete process.env.AI_SUPPORT_ENABLED; else process.env.AI_SUPPORT_ENABLED = before; }
+    expect(cfg.aiSupport.switchInvalid).toBe(true);
+  });
+  test('empty is the same as unset; case and spaces do not matter for true and false', () => {
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: '' })).toBe(false);
+    expect(enabledWith({ NODE_ENV: 'development', AI_SUPPORT_ENABLED: '' })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: ' TRUE ' })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: 'False' })).toBe(false);
+  });
   test('an empty AI key is accepted and means AI is off (tests blank the developer\'s key)', () => {
     expect(process.env.OPENROUTER_API_KEY).toBe('');
     expect(require('../src/config').ai.apiKey).toBe('');
