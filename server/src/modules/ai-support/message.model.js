@@ -13,8 +13,12 @@ const mongoose = require('mongoose');
  *   ticket           a ticket was opened or updated for this conversation
  *   unavailable      the assistant could not answer (model down, timeout); the app offers a retry
  *   notice           a system line (a person has taken over, a message went to the ticket)
+ *   team_reply       a ZappyOne team member's reply on the ticket, copied in while they have taken
+ *                    over the chat (role 'team'; ai-support/team-replies). Never sent to the model.
  */
-const KINDS = ['text', 'answer', 'clarify', 'escalation_offer', 'ticket', 'unavailable', 'notice'];
+const KINDS = ['text', 'answer', 'clarify', 'escalation_offer', 'ticket', 'unavailable', 'notice', 'team_reply'];
+// user: the account holder; assistant: the AI (and system notices); team: a person at ZappyOne.
+const ROLES = ['user', 'assistant', 'team'];
 
 const messageSchema = new mongoose.Schema(
   {
@@ -23,7 +27,7 @@ const messageSchema = new mongoose.Schema(
       kind: { type: String, required: true },
       id: { type: mongoose.Schema.Types.ObjectId, required: true },
     },
-    role: { type: String, enum: ['user', 'assistant'], required: true },
+    role: { type: String, enum: ROLES, required: true },
     kind: { type: String, enum: KINDS, required: true },
     text: { type: String, maxlength: 4000, required: true },
     redacted: { type: Boolean, default: false },
@@ -43,6 +47,13 @@ const messageSchema = new mongoose.Schema(
     clientMessageId: { type: String, maxlength: 64, default: null },
     // The person's message an assistant reply answers.
     replyTo: { type: mongoose.Schema.Types.ObjectId, default: null },
+    // A team reply: who wrote it (kept for the team and the audit; the app shows "ZappyOne team") and the
+    // ticket message it copies, so the same reply is never copied twice.
+    author: {
+      kind: { type: String, enum: ['admin'], default: undefined },
+      id: { type: mongoose.Schema.Types.ObjectId, default: undefined },
+    },
+    ticketMessageId: { type: mongoose.Schema.Types.ObjectId, default: undefined },
   },
   { timestamps: true },
 );
@@ -53,5 +64,11 @@ messageSchema.index(
   { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } },
 );
 
+messageSchema.index(
+  { conversationId: 1, ticketMessageId: 1 },
+  { unique: true, partialFilterExpression: { ticketMessageId: { $type: 'objectId' } } },
+);
+
 module.exports = mongoose.model('AiSupportMessage', messageSchema);
 module.exports.KINDS = KINDS;
+module.exports.ROLES = ROLES;

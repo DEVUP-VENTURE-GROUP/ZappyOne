@@ -13,6 +13,7 @@ const { answerTurn, enabled } = require('./orchestrator');
 const { triage } = require('./triage');
 const { reserveTurn, ready: limiterReady } = require('./limiter');
 const escalation = require('./escalation');
+const teamReplies = require('./team-replies');
 
 const AUDIENCE = { user: 'customer', worker: 'servicepro', shop: 'servicepro', event_partner: 'servicepro' };
 const LOCK_MS = 30_000;
@@ -78,6 +79,8 @@ async function load(ctx, id) {
 
 async function get(ctx, id) {
   const c = await load(ctx, id);
+  // Taken over: bring in any team reply not copied yet (team-replies.js), so the person sees it here.
+  if (c.handoff?.state === 'human_active') await teamReplies.syncConversation(c);
   const messages = await Message.find({ conversationId: c._id }).sort({ createdAt: 1 }).limit(200).lean();
   return { conversation: await conversationView(c), messages: messages.map(messageView) };
 }
@@ -126,6 +129,8 @@ async function send(ctx, id, { text, clientMessageId = null }) {
     let handedOver = locked.handoff?.state === 'human_active';
     if (handedOver && !(await escalation.openTicketOf(ctx, locked))) {
       // The team resolved or closed the ticket: the assistant answers again, and nothing goes into a closed ticket.
+      // Their last replies are copied in first, so nothing they wrote is missed.
+      await teamReplies.syncConversation(locked);
       await Conversation.updateOne({ _id: conv._id, 'handoff.state': 'human_active' }, { $set: { 'handoff.state': 'none', 'handoff.by': null, 'handoff.at': new Date() } });
       handedOver = false;
     }
@@ -229,7 +234,7 @@ async function adminForTicket(ticketId) {
       const messages = await Message.find({ conversationId: c._id }).sort({ createdAt: 1 }).limit(500).lean();
       return {
         conversation: { ...(await conversationView(c)), owner: { kind: c.owner.kind } },
-        messages: messages.map((m) => ({ ...messageView(m), toolsUsed: m.toolsUsed || [], model: m.model || null, latencyMs: m.latencyMs ?? null })),
+        messages: messages.map((m) => ({ ...messageView(m), toolsUsed: m.toolsUsed || [], model: m.model || null, latencyMs: m.latencyMs ?? null, authorId: m.author?.id || null })),
       };
     })),
   };
@@ -260,6 +265,8 @@ async function adminSetHandover(ticketId, adminId, takeOver) {
 
   const out = [];
   for (const c of convs) {
+    // Handing back: copy the team's last replies in first, so the person sees everything they wrote.
+    if (!takeOver) await teamReplies.syncConversation(c);
     const done = await Conversation.findOneAndUpdate(
       { _id: c._id, 'handoff.state': from },
       { $set: { ...set, ...(takeOver && !c.ticketId ? { ticketId: ticket._id } : {}), lastMessageAt: new Date() }, $inc: { messageCount: 1 } },

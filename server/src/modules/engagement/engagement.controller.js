@@ -209,6 +209,8 @@ async function adminReplyTicket(req, res, next) {
       ticket.status = 'in_progress';
     }
     await ticket.save();
+    // A chat a team member has taken over shows this reply too (never throws; retried when the chat opens).
+    await require('../ai-support/team-replies').syncTicket(ticket.toObject());
     require('./support-notify').toRaiser(ticket, req.body.text);
     await require('../admin/audit.service').fromRequest(req, 'admin.support_reply', { kind: 'ticket', id: req.params.id }, null, { text: req.body.text, status: req.body.status });
     res.json({ ticket });
@@ -227,6 +229,7 @@ async function adminUpdateTicketStatus(req, res, next) {
     }
     if (!ticket.assignedTo) ticket.assignedTo = req.auth.sub;
     await ticket.save();
+    if (req.body.note) await require('../ai-support/team-replies').syncTicket(ticket.toObject());
     res.json({ ticket });
   } catch (err) { next(err); }
 }

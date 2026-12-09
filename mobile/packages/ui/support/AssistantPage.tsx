@@ -12,7 +12,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AlertCircle, BookOpen, CheckCircle2, History, Plus, RotateCcw, Send, ShieldCheck, Sparkles, Ticket } from 'lucide-react-native';
+import { AlertCircle, BookOpen, CheckCircle2, Headphones, History, Plus, RotateCcw, Send, ShieldCheck, Sparkles, Ticket } from 'lucide-react-native';
 import {
   useAiSupportConversationQuery, useAiSupportConversationsQuery, useAiSupportStatusQuery,
   useEscalateAiSupportMutation, useSendAiSupportMessageMutation, useStartAiSupportConversationMutation,
@@ -27,9 +27,10 @@ import { radius } from '../theme/radius';
 import { spacing } from '../theme/spacing';
 import { STATUS } from './ticketMeta';
 
-type Kind = 'text' | 'answer' | 'clarify' | 'escalation_offer' | 'ticket' | 'unavailable' | 'notice';
+type Kind = 'text' | 'answer' | 'clarify' | 'escalation_offer' | 'ticket' | 'unavailable' | 'notice' | 'team_reply';
+// team: a person at ZappyOne who has taken over the chat (their ticket replies, copied in by the server).
 interface Msg {
-  _id: string; role: 'user' | 'assistant'; kind: Kind; text: string; redacted?: boolean;
+  _id: string; role: 'user' | 'assistant' | 'team'; kind: Kind; text: string; redacted?: boolean;
   sources?: { id: string; title: string }[]; ticket?: { id: string; reference: string; reused?: boolean } | null;
   retryable?: boolean; clientMessageId?: string | null; createdAt: string;
 }
@@ -62,10 +63,12 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
 
   // A retried send can find its message still being answered on the server: the screen then polls
   // this conversation (RTK stops polling on unmount and on change) until the reply lands, at most 30 s.
+  // While a team member has taken over, it polls every 15 s so their replies show up here.
   const [awaiting, setAwaiting] = useState<{ conversationId: string; after: string } | null>(null);
-  const { data, isFetching, isError, refetch } = useAiSupportConversationQuery(conversationId, {
+  const [takenOver, setTakenOver] = useState(false);
+  const { data, isFetching, isError, refetch, fulfilledTimeStamp } = useAiSupportConversationQuery(conversationId, {
     skip: !conversationId,
-    pollingInterval: awaiting && awaiting.conversationId === conversationId ? 4000 : 0,
+    pollingInterval: awaiting && awaiting.conversationId === conversationId ? 4000 : takenOver ? 15000 : 0,
   });
   const [start] = useStartAiSupportConversationMutation();
   const [sendMessage] = useSendAiSupportMessageMutation();
@@ -76,7 +79,10 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
-  const [convOverride, setConvOverride] = useState<Conversation | null>(null);
+  const [convOverride, setConvOverrideState] = useState<Conversation | null>(null);
+  // When a send or a raised ticket last told us the conversation's state, to compare with the last fetch.
+  const overrideAt = useRef(0);
+  const setConvOverride = (c: Conversation | null) => { overrideAt.current = c ? Date.now() : 0; setConvOverrideState(c); };
   // Set when the server says AI answers are paused for this account (limits unavailable or reached).
   const [blocked, setBlocked] = useState<string | null>(null);
   const list = useRef<FlatList<Msg | Pending>>(null);
@@ -95,6 +101,10 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   }, [conversationId]);
 
   const conversation: Conversation | null = convOverride || data?.conversation || null;
+  // Taken over by a team member? Whichever the server said last: a fetch (polls included) or a send's reply.
+  const latest = convOverride && overrideAt.current > (fulfilledTimeStamp || 0) ? convOverride : data?.conversation || convOverride;
+  const humanActive = latest?.handoff?.state === 'human_active';
+  useEffect(() => { setTakenOver(humanActive); }, [humanActive]);
   const messages: Msg[] = useMemo(() => {
     const byId = new Map<string, Msg>();
     for (const m of [...(data?.messages || []), ...extra]) byId.set(m._id, m);
@@ -219,6 +229,20 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
       );
     }
     if (m.kind === 'notice') return <Text variant="caption" color={ink[500]} style={styles.notice}>{m.text}</Text>;
+    if (m.role === 'team') {
+      // A person, never labelled as the AI.
+      return (
+        <View style={[styles.bubble, styles.them, styles.team]} accessibilityLabel={t('assistant.teamReplyA11y', 'Reply from the ZappyOne team')}>
+          <View style={styles.inline}>
+            <Headphones size={11} color={success[700]} />
+            <Text variant="caption" weight="black" color={success[700]}>{t('assistant.teamLabel', 'ZAPPYONE TEAM')}</Text>
+          </View>
+          <Text variant="bodySmall" color={ink[900]}>{m.text}</Text>
+          {m.redacted ? <Text variant="caption" color={ink[400]}>{t('assistant.redacted', 'Sensitive details were removed before saving')}</Text> : null}
+          <Text variant="caption" color={ink[400]}>{time(m.createdAt)}</Text>
+        </View>
+      );
+    }
     if (m.kind === 'ticket' && m.ticket) {
       return (
         <View style={styles.ticketCard}>
@@ -312,6 +336,13 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
           renderItem={renderItem} />
       )}
 
+      {humanActive && !blocked ? (
+        <View style={styles.teamBanner} accessibilityLiveRegion="polite">
+          <Headphones size={14} color={success[700]} />
+          <Text variant="caption" weight="bold" color={success[700]} style={styles.flex}>{t('assistant.teamActive', 'A ZappyOne team member is answering. The assistant will not reply until they hand back.')}</Text>
+        </View>
+      ) : null}
+
       {blocked ? (
         <View style={styles.blocked} accessibilityLiveRegion="assertive">
           <AlertCircle size={14} color={accent[700]} />
@@ -368,6 +399,7 @@ const styles = StyleSheet.create({
   meFailed: { backgroundColor: danger[600] },
   typing: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   notice: { alignSelf: 'center', textAlign: 'center', paddingHorizontal: spacing.lg },
+  team: { borderLeftWidth: 3, borderLeftColor: success[600] },
   ticketCard: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, padding: spacing.md, borderRadius: radius.medium, backgroundColor: success[50] },
   ticketStrip: { flexDirection: 'row', alignItems: 'center', gap: 6, marginHorizontal: spacing.base, marginTop: spacing.sm, paddingHorizontal: spacing.md, paddingVertical: 8, borderRadius: radius.medium, backgroundColor: zappy[50] },
   suggestions: { gap: spacing.sm, paddingHorizontal: spacing.base, paddingBottom: spacing.sm },
@@ -377,6 +409,7 @@ const styles = StyleSheet.create({
   dim: { opacity: 0.4 },
   historyList: { gap: spacing.sm, paddingBottom: spacing.xl },
   offRow: { gap: spacing.sm, alignItems: 'flex-start' },
+  teamBanner: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginHorizontal: spacing.base, marginBottom: spacing.sm, padding: spacing.md, borderRadius: radius.medium, backgroundColor: success[50] },
   blocked: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginHorizontal: spacing.base, marginBottom: spacing.sm, padding: spacing.md, borderRadius: radius.medium, backgroundColor: accent[50] },
   historyRow: { padding: spacing.md, borderRadius: radius.medium, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   historyActive: { borderColor: zappy[300], backgroundColor: zappy[50] },

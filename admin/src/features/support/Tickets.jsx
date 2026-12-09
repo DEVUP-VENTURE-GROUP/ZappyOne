@@ -70,9 +70,9 @@ function AssistantTranscript({ ticketId, ticketStatus }) {
               {/* Long conversations scroll inside the row instead of stretching the table. */}
               <div className="max-h-96 overflow-y-auto space-y-1.5 pr-1">
                 {messages.map((m) => (
-                  <div key={m._id} className={`rounded-md px-2.5 py-1.5 text-xs ${m.role === 'user' ? 'bg-white border border-slate-100 mr-8' : 'bg-violet-100/60 ml-8'}`}>
+                  <div key={m._id} className={`rounded-md px-2.5 py-1.5 text-xs ${m.role === 'user' ? 'bg-white border border-slate-100 mr-8' : m.role === 'team' ? 'bg-emerald-50 border border-emerald-100 ml-8' : 'bg-violet-100/60 ml-8'}`}>
                     <p className="text-[10px] font-bold uppercase text-slate-500">
-                      {m.role === 'user' ? (FROM[conversation.owner?.kind] || 'Customer') : 'Assistant (AI)'}
+                      {m.role === 'user' ? (FROM[conversation.owner?.kind] || 'Customer') : m.role === 'team' ? 'ZappyOne team (reply copied from the ticket)' : 'Assistant (AI)'}
                       {m.toolsUsed?.length ? ` · looked up ${m.toolsUsed.join(', ')}` : ''}
                       {m.kind === 'unavailable' ? ' · could not answer' : ''}
                     </p>
