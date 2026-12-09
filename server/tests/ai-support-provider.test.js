@@ -115,3 +115,50 @@ test('each model call gets at most the time left before the turn deadline', asyn
   for (const t of timeouts) expect(t).toBeLessThanOrEqual(5000);
   spy.mockRestore();
 });
+
+describe('usage accounting (onAttempt): one report per attempt, counts only', () => {
+  const withUsage = (content, model, usage) => ({ status: 200, ok: true, json: async () => ({ model, choices: [{ message: { content } }], usage }) });
+
+  test('each attempt reports its model, outcome and the tokens the provider sent; a fallback is its own attempt', async () => {
+    fetchSequence(status(429), withUsage('answer', 'model-b-2026', { prompt_tokens: 812, completion_tokens: 40, total_tokens: 852, cost: 0.0004 }));
+    const seen = [];
+    const out = await completeWithFallback({ models: ['model-a', 'model-b'], messages: [], onAttempt: (a) => seen.push(a) });
+    expect(out.usage).toEqual({ promptTokens: 812, completionTokens: 40, providerCost: 0.0004 });
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({ provider: 'openrouter', model: 'model-a', outcome: 'RATE_LIMITED', status: 429, sent: true, usage: null });
+    expect(seen[1]).toMatchObject({ model: 'model-b', responseModel: 'model-b-2026', outcome: 'ok', status: 200, usage: { promptTokens: 812, completionTokens: 40 } });
+    expect(Number.isFinite(seen[1].latencyMs)).toBe(true);
+    // Nothing that could carry a secret or content: no headers, no body, no text.
+    expect(JSON.stringify(seen)).not.toMatch(/Bearer|test-key-not-real|answer|Authorization/);
+  });
+
+  test('missing or malformed usage is reported as null, never invented', async () => {
+    fetchSequence(withUsage('a', 'm', undefined), withUsage('b', 'm', { prompt_tokens: 'many' }), withUsage('c', 'm', { prompt_tokens: -5, completion_tokens: 7 }));
+    const seen = [];
+    await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
+    await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
+    await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
+    expect(seen.map((a) => a.usage)).toEqual([null, null, { promptTokens: null, completionTokens: 7 }]);
+  });
+
+  test('timeouts, empty answers and a resting breaker are reported; resting means nothing was sent', async () => {
+    const timeout = Object.assign(new Error('t'), { name: 'TimeoutError' });
+    fetchSequence(timeout, withUsage('   ', 'm', { prompt_tokens: 100, completion_tokens: 0 }));
+    const seen = [];
+    await expect(completeWithFallback({ models: ['m1', 'm2'], messages: [], onAttempt: (a) => seen.push(a) })).rejects.toBeTruthy();
+    expect(seen.map((a) => [a.outcome, a.sent])).toEqual([['TIMEOUT', true], ['EMPTY', true]]);
+    expect(seen[1].usage).toEqual({ promptTokens: 100, completionTokens: 0 });
+    for (let i = 0; i < 5; i += 1) { fetchSequence(status(503)); await completeWithFallback({ models: ['m'], messages: [] }).catch(() => {}); }
+    const resting = [];
+    await expect(completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => resting.push(a) })).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    expect(resting).toEqual([expect.objectContaining({ outcome: 'RESTING', sent: false })]);
+  });
+
+  test('a throwing accounting callback never breaks the call, and callers without one behave exactly as before', async () => {
+    fetchSequence(ok('fine'));
+    await expect(completeWithFallback({ models: ['m'], messages: [], onAttempt: () => { throw new Error('boom'); } })).resolves.toMatchObject({ text: 'fine' });
+    fetchSequence(ok('fine'));
+    await expect(completeWithFallback({ models: ['m'], messages: [] })).resolves.toMatchObject({ text: 'fine', usage: null });
+    expect(sentBodies.at(-1)).not.toHaveProperty('onAttempt');
+  });
+});

@@ -38,6 +38,11 @@ module.exports = {
     await require('../admin/audit.service').fromRequest(req, 'admin.ai_conversation_takeover', { kind: 'ticket', id: req.params.ticketId }, null, { changed: out.changed });
     res.json(out);
   }),
+  // Token use and estimated cost per day and month, and today's platform budget (support area, read).
+  adminUsage: wrap(async (req, res) => {
+    const days = Math.min(Math.max(parseInt(req.query.days, 10) || 31, 1), 400);
+    res.json(await require('./usage').summary({ days }));
+  }),
   adminRelease: wrap(async (req, res) => {
     const out = await svc.adminSetHandover(req.params.ticketId, req.auth.sub, false);
     await require('../admin/audit.service').fromRequest(req, 'admin.ai_conversation_release', { kind: 'ticket', id: req.params.ticketId }, null, { changed: out.changed });

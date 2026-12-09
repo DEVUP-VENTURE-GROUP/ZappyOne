@@ -3,6 +3,8 @@
 // (orchestrator.answerTurn, ai/chat.service.chat, lens/openrouter.service.analyzeImage) against a MOCKED fetch
 // that tells them apart by the X-Title each one sends: no request leaves the process.
 jest.mock('../src/modules/ai-support/knowledge', () => ({ retrieve: async () => [] }));
+// No database here: ops alerts raised by failing turns (ai-support/alerts) go nowhere.
+jest.mock('../src/modules/admin/ops-alerts', () => ({ raise: jest.fn(async () => null) }));
 
 const config = require('../src/config');
 const breaker = require('../src/core/resilience/breaker');
@@ -98,4 +100,18 @@ test('the assistant\'s breaker recovers on its own: after the cool-down one succ
     expect((await ask()).kind).toBe('answer');
   } finally { Date.now.mockRestore(); }
   expect(breaker.stateOf(BREAKER_KEY)).toEqual({ fails: 0, openUntil: 0 });
+});
+
+test('when the assistant\'s breaker opens, ops gets an alert (throttled), and Lens failures raise none', async () => {
+  const alerts = require('../src/modules/ai-support/alerts');
+  alerts.reset();
+  const spy = jest.spyOn(alerts, 'breakerOpen').mockReturnValue(null);
+  try {
+    down.add('lens');
+    await scan().catch(() => {}); await scan().catch(() => {});
+    expect(spy).not.toHaveBeenCalled();
+    down.add('assistant');
+    for (let i = 0; i < 6; i += 1) await ask();
+    expect(spy).toHaveBeenCalledWith(BREAKER_KEY);
+  } finally { spy.mockRestore(); }
 });

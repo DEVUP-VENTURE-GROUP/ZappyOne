@@ -102,6 +102,8 @@ function warnMissingEnv() {
 async function start() {
   warnMissingEnv();
   await connectMongo();
+  // The AI assistant is off in production unless AI_SUPPORT_ENABLED=true; when it is on, ops is told (never throws).
+  require('./modules/ai-support/alerts').startupCheck();
   await reconcileWorkers();
   await ensureAdminSeeded();
   await seedPlans();

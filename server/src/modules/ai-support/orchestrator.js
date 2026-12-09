@@ -20,6 +20,8 @@ const { systemPrompt, historyMessages, userTurn, toolTurn } = require('./prompt'
 const { parseReply, guardMessage } = require('./respond');
 const { triage } = require('./triage');
 const { redact } = require('./redact');
+const breaker = require('../../core/resilience/breaker');
+const alerts = require('./alerts');
 
 const MAX_MODEL_CALLS = 3;
 // The assistant's own circuit breaker: its model failures never rest ZappyLens or admin AI ('openrouter').
@@ -41,8 +43,10 @@ const reply = (kind, text, extra = {}) => ({
  * @param text     the person's message, redacted
  * @param history  earlier messages, oldest first: [{ role, text }]
  * @param ticketRef '#ab12cd34' when a ticket is already open for this conversation
+ * @param meter    optional array: every model request this turn makes (or tries) is pushed onto it,
+ *                 with its tokens and outcome, for usage accounting and the budget (usage.js)
  */
-async function answerTurn({ ctx, text, history = [], ticketRef = null, audience }) {
+async function answerTurn({ ctx, text, history = [], ticketRef = null, audience, meter = null }) {
   const started = Date.now();
   const log = { role: ctx.role, calls: 0, tools: [], denied: 0, outcome: null };
   const done = (r) => {
@@ -80,15 +84,23 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience 
 
   while (log.calls < MAX_MODEL_CALLS) {
     let out;
+    const seen = meter ? meter.length : 0;
     try {
       log.calls += 1;
       out = await completeWithFallback({
         models: config.aiSupport.models, messages, json: true, deadline,
         maxTokens: config.aiSupport.maxTokens, temperature: 0.2, title: 'ZappyOne Assistant', breakerKey: BREAKER_KEY,
+        onAttempt: meter ? (a) => meter.push(a) : null,
       });
     } catch (e) {
       log.error = e.code || 'UNKNOWN';
+      alerts.turnFailed(log.error);
+      if (breaker.stateOf(BREAKER_KEY).openUntil > Date.now()) alerts.breakerOpen(BREAKER_KEY);
       return done(reply('unavailable', UNAVAILABLE_TEXT, { retryable: true, model }));
+    }
+    // An answer always counts: if no attempt reported it (a provider without accounting), it is charged at the estimate.
+    if (meter && !meter.slice(seen).some((a) => a.outcome === 'ok')) {
+      meter.push({ provider: out.provider || null, model: out.model || null, responseModel: out.model || null, outcome: 'ok', status: null, sent: true, usage: out.usage || null, latencyMs: null });
     }
     model = out.model;
     const parsed = parseReply(out.text);

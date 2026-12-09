@@ -99,6 +99,17 @@ const schema = Joi.object({
   AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
   AI_SUPPORT_DAILY_LIMIT:    Joi.number().min(1).default(150),                       // model turns per account per day (India date)
   AI_SUPPORT_PER_MINUTE:     Joi.number().min(1).default(12),                        // model turns per account per minute
+  // Platform-wide daily budget for the assistant, all accounts together, per UTC day (ai-support/budget.js).
+  // 0 switches a limit off; with BOTH off the assistant refuses to answer in production (no budget, no AI).
+  AI_SUPPORT_GLOBAL_DAILY_TOKENS: Joi.number().integer().min(0).default(2_000_000),
+  AI_SUPPORT_GLOBAL_DAILY_COST:   Joi.number().min(0).default(0),                    // in AI_SUPPORT_PRICING_CURRENCY; needs a price for every model
+  AI_SUPPORT_BUDGET_WARN_PCT:     Joi.number().min(1).max(100).default(80),          // ops alert once a day's use passes this share of a limit
+  AI_SUPPORT_BUDGET_CALL_TOKENS:  Joi.number().integer().min(100).max(200_000).default(3000), // held per model call; charged when usage is not reported
+  // Per-model prices, per 1 million tokens, as JSON: {"<model slug>":{"input":0.1,"output":0.4}}. Copy them from the
+  // provider's price list; nothing here is a default. A model without a price has no cost estimate (tokens are still counted).
+  AI_SUPPORT_PRICING:             Joi.string().allow('').default(''),
+  AI_SUPPORT_PRICING_CURRENCY:    Joi.string().trim().uppercase().length(3).default('USD'),
+  AI_SUPPORT_FAILURE_ALERT:       Joi.number().integer().min(1).default(5),          // failed assistant turns within 10 minutes that raise an ops alert
   LENS_MODEL_FAST:           Joi.string().default('google/gemini-2.5-flash'),       // cheap first-pass vision (OpenRouter slug)
   LENS_MODEL_SMART:          Joi.string().default('anthropic/claude-sonnet-4.6'),   // escalation for ambiguous scans
   LENS_CONFIDENCE_THRESHOLD: Joi.number().min(0).max(1).default(0.7),               // below → escalate to smart model
@@ -216,6 +227,15 @@ module.exports = {
     maxTokens:    env.AI_SUPPORT_MAX_TOKENS,
     dailyLimit:   env.AI_SUPPORT_DAILY_LIMIT,
     perMinute:    env.AI_SUPPORT_PER_MINUTE,
+    budget: {
+      dailyTokens: env.AI_SUPPORT_GLOBAL_DAILY_TOKENS,
+      dailyCost:   env.AI_SUPPORT_GLOBAL_DAILY_COST,
+      warnPct:     env.AI_SUPPORT_BUDGET_WARN_PCT,
+      callTokens:  env.AI_SUPPORT_BUDGET_CALL_TOKENS,
+    },
+    pricing:         env.AI_SUPPORT_PRICING,
+    pricingCurrency: env.AI_SUPPORT_PRICING_CURRENCY,
+    failureAlert:    env.AI_SUPPORT_FAILURE_ALERT,
   },
   lens: {
     apiKey:              env.OPENROUTER_API_KEY,

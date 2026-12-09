@@ -13,6 +13,9 @@ const { answerTurn, enabled } = require('./orchestrator');
 const { triage } = require('./triage');
 const { reserveTurn, ready: limiterReady } = require('./limiter');
 const escalation = require('./escalation');
+const budget = require('./budget');
+const usage = require('./usage');
+const alerts = require('./alerts');
 const teamReplies = require('./team-replies');
 
 const AUDIENCE = { user: 'customer', worker: 'servicepro', shop: 'servicepro', event_partner: 'servicepro' };
@@ -54,8 +57,9 @@ async function conversationView(c) {
 }
 
 function status(ctx) {
-  // Off when switched off, without a model key, or when the AI limits cannot be enforced (limiter.js).
-  return { enabled: enabled() && limiterReady(), name: 'ZappyOne Assistant', isAI: true, disclosure: DISCLOSURE, suggestions: SUGGESTIONS[ctx.role] || [] };
+  // Off when switched off, without a model key, or when the AI limits cannot be enforced
+  // (per account: limiter.js; platform-wide: budget.js).
+  return { enabled: enabled() && limiterReady() && budget.configured().ok, name: 'ZappyOne Assistant', isAI: true, disclosure: DISCLOSURE, suggestions: SUGGESTIONS[ctx.role] || [] };
 }
 
 async function list(ctx) {
@@ -118,6 +122,9 @@ async function send(ctx, id, { text, clientMessageId = null }) {
   ).lean();
   if (!locked) throw BUSY();
 
+  let hold = null; // platform budget hold (budget.js), settled in finally
+  const meter = []; // every model request this turn makes (usage.js)
+  let userMsgId = null;
   try {
     // The same message may have landed while we waited for the lock (two taps, one id).
     if (clientMessageId) {
@@ -136,7 +143,12 @@ async function send(ctx, id, { text, clientMessageId = null }) {
     }
     const callsModel = !handedOver && enabled() && !triage(clean.text, ctx);
     // No model call without a reservation; a retry of the same message reuses its reservation.
-    if (callsModel) await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
+    // Then the platform-wide daily budget (budget.js): it holds an estimate now and is settled after the turn.
+    if (callsModel) {
+      await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
+      hold = await budget.reserve({ conversationId: conv._id, clientMessageId });
+      alerts.budgetShare(hold.day, hold.share, budget.limits().warnPct);
+    }
 
     let userMsg;
     try {
@@ -144,6 +156,7 @@ async function send(ctx, id, { text, clientMessageId = null }) {
         conversationId: conv._id, owner: conv.owner, role: 'user', kind: 'text',
         text: clean.text, redacted: clean.redacted, clientMessageId,
       });
+      userMsgId = userMsg._id;
     } catch (e) {
       if (e?.code === 11000 && clientMessageId) {
         const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
@@ -162,7 +175,7 @@ async function send(ctx, id, { text, clientMessageId = null }) {
       const history = (await Message.find({ conversationId: conv._id, _id: { $ne: userMsg._id }, kind: { $in: HISTORY_KINDS } })
         .sort({ createdAt: -1 }).limit(10).select('role text').lean()).reverse();
       const ticketRef = locked.handoff?.state === 'ticket_open' && locked.ticketId ? escalation.ticketRef(locked.ticketId) : null;
-      result = await answerTurn({ ctx, text: clean.text, history, ticketRef, audience: locked.audience });
+      result = await answerTurn({ ctx, text: clean.text, history, ticketRef, audience: locked.audience, meter });
     }
 
     const answer = await Message.create({
@@ -185,9 +198,18 @@ async function send(ctx, id, { text, clientMessageId = null }) {
     const updated = await Conversation.findOneAndUpdate({ _id: conv._id }, { $set: set, $inc: { messageCount: 2 } }, { new: true }).lean();
     return { userMessage: messageView(userMsg), assistantMessage: messageView(answer), conversation: await conversationView({ ...updated, busyUntil: null }), pending: false };
   } catch (e) {
-    if (!(e?.status >= 400 && e.status < 500) && e?.code !== 'AI_LIMITER_UNAVAILABLE') logger.warn({ err: e.name, code: e.code }, '[ai-support] send failed');
+    const failClosed = ['AI_LIMITER_UNAVAILABLE', 'AI_BUDGET_UNAVAILABLE'].includes(e?.code);
+    if (!(e?.status >= 400 && e.status < 500) && !failClosed) logger.warn({ err: e.name, code: e.code }, '[ai-support] send failed');
+    if (e?.code === 'AI_LIMITER_UNAVAILABLE') alerts.accountingFailure('limiter');
+    if (e?.code === 'AI_BUDGET_UNAVAILABLE') {
+      if (['redis', 'timeout', 'script', 'reply'].includes(e.reason)) alerts.accountingFailure('redis', e.reason);
+      else alerts.budgetMisconfigured(e.reason);
+    }
+    if (e?.code === 'AI_BUDGET_EXHAUSTED') alerts.budgetExhausted(e.day, e.limit);
     throw e;
   } finally {
+    // The budget hold is settled with what was really used (nothing, if the model was never called).
+    if (hold) await usage.settleTurn(hold, meter, { conversationId: conv._id, messageId: userMsgId, owner: conv.owner });
     // Every path frees the conversation for the next message, and only this request's own lock.
     await Conversation.updateOne({ _id: conv._id, busyUntil: locked.busyUntil }, { $set: { busyUntil: null } }).catch(() => {});
   }

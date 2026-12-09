@@ -39,8 +39,17 @@ const openrouter = {
    * `response_format: json_object`); callers still parse defensively because
    * not every routed provider honours it.
    */
-  async complete({ model, messages, maxTokens = 800, temperature = 0.2, json = false, timeoutMs = 15000, title = 'ZappyOne', breakerKey = BREAKER }) {
+  async complete({ model, messages, maxTokens = 800, temperature = 0.2, json = false, timeoutMs = 15000, title = 'ZappyOne', breakerKey = BREAKER, onAttempt = null }) {
     if (!openrouter.enabled()) throw new ProviderError('UNAVAILABLE', 'AI is not configured');
+    const started = Date.now();
+    // Usage accounting (optional): one report per attempt, sent to the provider or not. Never content, never headers.
+    const report = (outcome, extra = {}) => {
+      if (typeof onAttempt !== 'function') return;
+      try {
+        onAttempt({ provider: 'openrouter', model, responseModel: null, outcome, status: null, sent: true, usage: null, latencyMs: Date.now() - started, ...extra });
+      } catch { /* accounting must never break the call */ }
+    };
+    const fail = (err, extra) => { report(err.code, { status: err.status, ...extra }); return err; };
     const body = {
       model,
       max_tokens: maxTokens,
@@ -64,25 +73,44 @@ const openrouter = {
         body: JSON.stringify(body),
       }, { timeoutMs });
     } catch (e) {
-      if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw new ProviderError('TIMEOUT', 'The model took too long', { retryable: true });
-      if (e?.code === 'SERVICE_RESTING') throw new ProviderError('UNAVAILABLE', 'AI is resting after repeated failures', { status: 503 });
-      throw new ProviderError('UPSTREAM', 'The model service failed', { status: e?.upstream || e?.status || null, retryable: true });
+      if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw fail(new ProviderError('TIMEOUT', 'The model took too long', { retryable: true }));
+      // Resting: the breaker refused before anything was sent, so nothing can have been billed.
+      if (e?.code === 'SERVICE_RESTING') throw fail(new ProviderError('UNAVAILABLE', 'AI is resting after repeated failures', { status: 503 }), { outcome: 'RESTING', sent: false });
+      throw fail(new ProviderError('UPSTREAM', 'The model service failed', { status: e?.upstream || e?.status || null, retryable: true }));
     }
 
     const data = await res.json().catch(() => null);
-    if (res.status === 429) throw new ProviderError('RATE_LIMITED', 'The model is rate limited', { status: 429, retryable: true });
-    if ([401, 402, 403].includes(res.status)) throw new ProviderError('UNAVAILABLE', 'The AI key was refused or has no credit', { status: res.status });
-    if (!res.ok) throw new ProviderError('REJECTED', 'The model refused the request', { status: res.status });
+    const usage = usageOf(data);
+    const responseModel = typeof data?.model === 'string' ? data.model : null;
+    if (res.status === 429) throw fail(new ProviderError('RATE_LIMITED', 'The model is rate limited', { status: 429, retryable: true }));
+    if ([401, 402, 403].includes(res.status)) throw fail(new ProviderError('UNAVAILABLE', 'The AI key was refused or has no credit', { status: res.status }));
+    if (!res.ok) throw fail(new ProviderError('REJECTED', 'The model refused the request', { status: res.status }));
     const text = data?.choices?.[0]?.message?.content;
-    if (typeof text !== 'string' || !text.trim()) throw new ProviderError('EMPTY', 'The model returned no text', { retryable: true });
+    // An empty answer may still have been billed: its usage, when reported, is kept.
+    if (typeof text !== 'string' || !text.trim()) throw fail(new ProviderError('EMPTY', 'The model returned no text', { retryable: true }), { usage, responseModel, status: res.status });
+    report('ok', { usage, responseModel, status: res.status });
     return {
       text: text.trim(),
-      model: data?.model || model,
+      model: responseModel || model,
       provider: 'openrouter',
-      usage: data?.usage ? { promptTokens: data.usage.prompt_tokens ?? null, completionTokens: data.usage.completion_tokens ?? null } : null,
+      usage,
     };
   },
 };
+
+/**
+ * Token counts from an OpenAI-compatible `usage` block, or null when the provider sent none.
+ * `cost` is kept only if the provider itself reports it (OpenRouter may); it is never computed here.
+ */
+function usageOf(data) {
+  const u = data?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const n = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
+  const out = { promptTokens: n(u.prompt_tokens), completionTokens: n(u.completion_tokens) };
+  if (out.promptTokens === null && out.completionTokens === null) return null;
+  if (Number.isFinite(u.cost) && u.cost >= 0) out.providerCost = u.cost;
+  return out;
+}
 
 const PROVIDERS = { openrouter };
 
@@ -119,4 +147,4 @@ async function completeWithFallback({ provider = 'openrouter', models, deadline 
   throw last || new ProviderError('UNAVAILABLE', 'No model configured');
 }
 
-module.exports = { ProviderError, getProvider, completeWithFallback, PROVIDERS, BREAKER };
+module.exports = { ProviderError, getProvider, completeWithFallback, usageOf, PROVIDERS, BREAKER };

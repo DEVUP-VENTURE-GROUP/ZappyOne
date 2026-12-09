@@ -49,6 +49,8 @@ adminRouter.get('/tickets/:ticketId/conversations', ctrl.adminForTicket);
 // Take over / hand back the chat behind a ticket (support:write: super_admin, ops, support, city_manager).
 adminRouter.post('/tickets/:ticketId/takeover', ctrl.adminTakeover);
 adminRouter.post('/tickets/:ticketId/release', ctrl.adminRelease);
+// AI usage and cost, and the platform-wide daily budget (support:read). Counts only: no message text.
+adminRouter.get('/usage', ctrl.adminUsage);
 
 module.exports = router;
 module.exports.adminRouter = adminRouter;

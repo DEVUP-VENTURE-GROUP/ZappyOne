@@ -22,6 +22,7 @@ const { startMongo, stopMongo } = require('./helpers');
 const provider = require('../src/modules/ai/provider');
 const config = require('../src/config');
 const limiter = require('../src/modules/ai-support/limiter');
+const budget = require('../src/modules/ai-support/budget');
 
 function findRedisServer() {
   if (process.env.REDIS_SERVER_BIN) return process.env.REDIS_SERVER_BIN;
@@ -264,5 +265,46 @@ maybe('AI limiter on a real, isolated, local Redis', () => {
     expect(await until(() => client.status === 'ready', 15000)).toBe(true);
     const back = await say(p, 'hello again');
     expect(back.status).toBe(200);
+  });
+
+  // The platform-wide daily budget (budget.js): the same Lua scripts on a real Redis, whose missing
+  // values are false (the in-process double returns a null userdata; the scripts accept both).
+  test('budget: a turn through the API holds, then settles at the per-call estimate when no usage is reported; keys expire', async () => {
+    const p = await person();
+    expect((await say(p, 'hello', { clientMessageId: 'bud-1' })).status).toBe(200);
+    const st = await budget.status();
+    expect(st).toMatchObject({ usedTokens: config.aiSupport.budget.callTokens, heldTokens: 0, turns: 1, expiredHolds: 0 });
+    for (const k of budget.keysFor(st.day)) {
+      expect(k).toContain('{aisup-global}');
+      const ttl = await admin.ttl(k);
+      if (ttl !== -2) { expect(ttl).toBeGreaterThan(3 * 86400 - 10); expect(ttl).toBeLessThanOrEqual(3 * 86400); }
+    }
+  });
+
+  test('budget atomicity: 40 concurrent holds against room for exactly 7 grant exactly 7', async () => {
+    config.aiSupport.budget = { ...limits.budget, dailyTokens: 7 * 3 * limits.budget.callTokens, dailyCost: 0 };
+    const now = Date.now();
+    const res = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => budget.reserve({ conversationId: 'cc', clientMessageId: `c${i}`, now })));
+    expect(res.filter((r) => r.status === 'fulfilled')).toHaveLength(7);
+    expect(res.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'AI_BUDGET_EXHAUSTED')).toBe(true);
+    const st = await budget.status(budget.utcDay(now));
+    expect(st).toMatchObject({ heldTokens: 7 * 3 * limits.budget.callTokens, turns: 7, refused: 33 });
+  });
+
+  test('budget on real Redis: a retried hold is reused, a second settle charges nothing, an expired hold is charged once', async () => {
+    const saved = budget.TIMING.holdMs;
+    try {
+      const now = Date.now();
+      const h = await budget.reserve({ conversationId: 'rr', clientMessageId: 'r1', now });
+      expect((await budget.reserve({ conversationId: 'rr', clientMessageId: 'r1', now })).outcome).toBe('reused');
+      expect((await budget.settle(h, { tokens: 321 }, now + 1)).outcome).toBe('ok');
+      expect((await budget.settle(h, { tokens: 321 }, now + 2)).outcome).toBe('gone');
+      budget.TIMING.holdMs = 1000;
+      const lost = await budget.reserve({ conversationId: 'rr', clientMessageId: 'r2', now });
+      await budget.reserve({ conversationId: 'rr', clientMessageId: 'r3', now: now + 5000 });
+      const st = await budget.status(budget.utcDay(now));
+      expect(st).toMatchObject({ usedTokens: 321 + lost.estimate.tokens, expiredHolds: 1 });
+      expect((await budget.settle(lost, { tokens: 5 }, now + 6000)).outcome).toBe('gone');
+    } finally { budget.TIMING.holdMs = saved; }
   });
 });

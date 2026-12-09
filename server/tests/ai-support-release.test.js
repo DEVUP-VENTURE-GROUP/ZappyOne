@@ -1,6 +1,8 @@
 // CP1 release readiness, through the real app and database with the AI MODEL MOCKED
 // (ai/provider completeWithFallback): no request reaches OpenRouter.
 //   - team replies: while a team member has taken over, their ticket replies show in the chat
+//   - the platform-wide daily budget, enforced on every model turn, failing closed
+//   - usage accounting and the admin usage view
 jest.mock('../src/modules/ai/provider', () => {
   const actual = jest.requireActual('../src/modules/ai/provider');
   return { ...actual, getProvider: () => ({ name: 'mock', enabled: () => true }), completeWithFallback: jest.fn() };
@@ -13,7 +15,7 @@ const provider = require('../src/modules/ai/provider');
 const config = require('../src/config');
 
 jest.setTimeout(180000);
-let app; let User; let SupportTicket; let Conversation; let Message;
+let app; let User; let SupportTicket; let Conversation; let Message; let Usage; let OpsAlert;
 let n = 0;
 let sent = [];
 const savedSupport = { ...config.aiSupport, budget: { ...config.aiSupport.budget } };
@@ -25,6 +27,8 @@ beforeAll(async () => {
   SupportTicket = require('../src/modules/engagement/support-ticket.model');
   Conversation = require('../src/modules/ai-support/conversation.model');
   Message = require('../src/modules/ai-support/message.model');
+  Usage = require('../src/modules/ai-support/usage.model');
+  OpsAlert = require('../src/modules/admin/ops-alerts').OpsAlert;
   await Message.syncIndexes();
 });
 afterAll(async () => { Object.assign(config.aiSupport, savedSupport); await stopMongo(); });
@@ -34,7 +38,9 @@ beforeEach(async () => {
   Object.assign(config.aiSupport, { ...savedSupport, enabled: true, budget: { ...savedSupport.budget, dailyTokens: 2_000_000, dailyCost: 0 }, pricing: '' });
   config.env = 'test';
   require('../src/modules/ai-support/limiter').deps.isReady = () => true;
+  require('../src/modules/ai-support/alerts').reset();
   await require('../src/config/redis').redis.flushall();
+  await Usage.deleteMany({});
 });
 
 const { signAccessToken } = require('../src/modules/auth/token.service');
@@ -190,7 +196,7 @@ describe('team replies show in the chat while a team member has taken over', () 
     expect((await Conversation.findById(id).lean()).handoff.state).toBe('none');
   });
 
-  test('nothing the team or the person wrote, and no key, reaches the logs while replies are copied', async () => {
+  test('nothing the team or the person wrote, and no key, reaches the logs while replies are copied and usage recorded', async () => {
     const logger = require('../src/core/logger');
     const lines = [];
     const spies = ['info', 'warn', 'error', 'debug'].map((lvl) => jest.spyOn(logger, lvl).mockImplementation((...args) => { lines.push(JSON.stringify(args)); }));
@@ -232,6 +238,107 @@ describe('team replies show in the chat while a team member has taken over', () 
     const anon = await request(app).post(`/api/test-admin/support/${ticketId}/reply`).send({ text: 'x' });
     expect({ status: anon.status, body: anon.body }).toMatchObject({ status: 401 });
     expect(await Message.countDocuments({ conversationId: id, role: 'team' })).toBe(0);
+  });
+});
+
+describe('the platform-wide daily budget, through the app', () => {
+  test('each answered turn is settled with the tokens the provider reported, and stored per request', async () => {
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    model({ type: 'answer', message: 'Refunds go back to the original payment method.', sources: [], usage: { promptTokens: 1400, completionTokens: 90 } });
+    expect((await say(h, id, 'how do refunds work?', { clientMessageId: 'b-1' })).status).toBe(200);
+    const day = require('../src/modules/ai-support/budget').utcDay(Date.now());
+    const st = await require('../src/modules/ai-support/budget').status(day);
+    expect(st).toMatchObject({ usedTokens: 1490, heldTokens: 0, turns: 1 });
+    const rows = await Usage.find({ conversationId: id }).lean();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ outcome: 'ok', promptTokens: 1400, completionTokens: 90, chargedTokens: 1490, usageReported: true, costNano: null });
+    expect(String(rows[0].owner.id)).toBe(String(c._id));
+  });
+
+  test('an answer with no usage reported is charged the per-call estimate, never nothing', async () => {
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    model({ type: 'answer', message: 'Usually within a day.', sources: [] });
+    await say(h, id, 'how long does a refund take?', { clientMessageId: 'b-2' });
+    const st = await require('../src/modules/ai-support/budget').status();
+    expect(st.usedTokens).toBe(config.aiSupport.budget.callTokens);
+    expect(await Usage.findOne({ conversationId: id }).lean()).toMatchObject({ estimated: true, usageReported: false });
+  });
+
+  test('budget used up: 429 AI_BUDGET_EXHAUSTED, no model call, nothing saved, an urgent alert, and a ticket still works', async () => {
+    config.aiSupport.budget.dailyTokens = 5000; // less than one turn's hold (3 x 3000)
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    model();
+    const r = await say(h, id, 'how do refunds work?', { clientMessageId: 'b-3' });
+    expect(r.status).toBe(429);
+    expect(r.body.code).toBe('AI_BUDGET_EXHAUSTED');
+    expect(provider.completeWithFallback).not.toHaveBeenCalled();
+    expect(await Message.countDocuments({ conversationId: id })).toBe(0);
+    await new Promise((res) => setTimeout(res, 50));
+    expect(await OpsAlert.findOne({ openKey: new RegExp('^ai-support:budget-exhausted:') }).lean()).toMatchObject({ urgent: true });
+    const e = await request(app).post(`/api/ai-support/conversations/${id}/escalate`).set(h).send({ category: 'other' });
+    expect(e.status).toBe(201);
+  });
+
+  test('budget store failing: 503, no model call, nothing saved, alerted; a ticket still works; it recovers by itself', async () => {
+    const redis = require('../src/config/redis').redis;
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    redis.aisupBudgetReserve = async () => { throw new Error('ERR script'); };
+    model();
+    const r = await say(h, id, 'where is my booking?', { clientMessageId: 'b-4' });
+    expect(r.status).toBe(503);
+    expect(r.body.code).toBe('AI_BUDGET_UNAVAILABLE');
+    expect(provider.completeWithFallback).not.toHaveBeenCalled();
+    expect(await Message.countDocuments({ conversationId: id })).toBe(0);
+    await new Promise((res) => setTimeout(res, 50));
+    expect(await OpsAlert.findOne({ openKey: 'ai-support:accounting:redis' }).lean()).toMatchObject({ urgent: true });
+    expect((await request(app).post(`/api/ai-support/conversations/${id}/escalate`).set(h).send({ category: 'other' })).status).toBe(201);
+    delete redis.aisupBudgetReserve; // Redis is back: the script is defined again on the next call
+    model({ type: 'answer', message: 'Your ticket is open; the team will reply there.', sources: [] });
+    expect((await say(h, id, 'where is my booking?', { clientMessageId: 'b-4' })).status).toBe(200);
+  });
+
+  test('in production with no limit set the assistant reports itself off and does not answer', async () => {
+    Object.assign(config.aiSupport.budget, { dailyTokens: 0, dailyCost: 0 });
+    config.env = 'production';
+    const c = await customer(); const h = auth(c._id);
+    const st = await request(app).get('/api/ai-support/status').set(h);
+    expect({ status: st.status, body: st.body }).toMatchObject({ status: 200, body: { enabled: false } });
+    const id = await startChat(h);
+    model();
+    const r = await say(h, id, 'hello', { clientMessageId: 'b-5' });
+    expect(r.status).toBe(503);
+    expect(provider.completeWithFallback).not.toHaveBeenCalled();
+  });
+
+  test('a message in a taken-over chat holds no budget', async () => {
+    const { h, id, ticketId } = await escalated();
+    await takeover(ticketId, (await admin()).headers);
+    model();
+    await say(h, id, 'still waiting', { clientMessageId: 'b-6' });
+    expect((await require('../src/modules/ai-support/budget').status()).turns).toBe(0);
+  });
+});
+
+describe('admin usage view', () => {
+  test('support staff see daily and monthly usage and today\'s budget; other roles and app users cannot', async () => {
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    model({ type: 'answer', message: 'Here is how it works.', sources: [], usage: { promptTokens: 1000, completionTokens: 100 } });
+    await say(h, id, 'how does it work?', { clientMessageId: 'u-1' });
+    const s = await request(app).get('/api/test-admin/support/ai/usage?days=7').set((await admin('support')).headers);
+    expect(s.status).toBe(200);
+    expect(s.body.days[0]).toMatchObject({ requests: 1, answered: 1, chargedTokens: 1100 });
+    expect(s.body.budget.today).toMatchObject({ usedTokens: 1100, limits: { tokens: 2_000_000 } });
+    expect(s.body.currency).toBe('USD');
+    expect(JSON.stringify(s.body)).not.toMatch(/how does it work|Here is how/);
+    for (const role of ['marketing', 'analyst']) {
+      expect([role, (await request(app).get('/api/test-admin/support/ai/usage').set((await admin(role)).headers)).status]).toEqual([role, 403]);
+    }
+    expect((await request(app).get('/api/test-admin/support/ai/usage').set(h)).status).toBe(403);
   });
 });
 
