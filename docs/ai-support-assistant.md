@@ -36,7 +36,7 @@ All of these are new except `ai/chat.service.js`, `config/index.js`, `routes/ind
 
 | File | Role |
 |---|---|
-| `server/src/modules/ai/provider.js` | Provider abstraction. `completeWithFallback()` tries each model in turn. A model that rejects JSON mode is retried without it. A refused key or no credit stops at once. There is an overall deadline. Errors carry stable codes: `TIMEOUT`, `RATE_LIMITED`, `UPSTREAM`, `EMPTY`, `REJECTED`, `UNAVAILABLE`. It uses the existing circuit breaker (`core/resilience/breaker`). |
+| `server/src/modules/ai/provider.js` | Provider abstraction. `completeWithFallback()` tries each model in turn. A model that rejects JSON mode is retried without it. A refused key or no credit stops at once. There is an overall deadline. Errors carry stable codes: `TIMEOUT`, `RATE_LIMITED`, `UPSTREAM`, `EMPTY`, `REJECTED`, `UNAVAILABLE`. It uses the existing circuit breaker (`core/resilience/breaker`). The assistant has its own breaker, `openrouter:ai-support`; admin AI and ZappyLens keep the shared `openrouter` one, so an outage in one never rests the other. |
 | `server/src/modules/ai/chat.service.js` | Existing admin AI helper, now built on the provider. Its contract is unchanged: the first answer, or `null`. |
 | `server/src/modules/ai-support/conversation.model.js` | `AiSupportConversation`: owner (from the token), audience, title, handover state, linked ticket, turn lock. |
 | `server/src/modules/ai-support/message.model.js` | `AiSupportMessage`: redacted text, kind, sources, tool names (never tool results), `clientMessageId` (unique per conversation), `replyTo`. |
@@ -71,6 +71,7 @@ The token decides who is asking. No endpoint accepts an account id.
 | `POST /api/ai-support/conversations/:id/messages` | owner only | Body `{ text (1–1000), clientMessageId? }`. Returns `{ userMessage, assistantMessage, conversation, pending, replayed? }`. Errors: 409 `ASSISTANT_BUSY` while another turn runs; 429 `AI_RATE_LIMITED` (with `retryAfterMs`) over the per-minute cap; 429 `AI_DAILY_LIMIT` over the daily cap; 503 `AI_LIMITER_UNAVAILABLE` when the limiter's Redis is down, failing or slow. See [Generation limits](#generation-limits). |
 | `POST /api/ai-support/conversations/:id/escalate` | owner only | Body `{ category?, note? }`. Returns 201 `{ ticket: { id, reference, status, reused }, message, conversation }`, or 409 `ALREADY_ESCALATING` on a concurrent tap. Never depends on the AI limiter: it works with Redis down. Has its own shared limiter (12 per minute, `aisupesc`), which, like every app-wide limiter, lets requests through if Redis is down. |
 | `GET /api/<admin-slug>/support/ai/tickets/:ticketId/conversations` | admin with the `support` area | `{ ticketId, conversations: [{ conversation, messages[] }] }`, with tool names, model and latency per message. Scoped to a ticket: only conversations linked to that ticket **and** owned by the person who raised it. A conversation never handed over cannot be read. Unknown or bad ticket id → 404; a form ticket → `conversations: []`. Every read writes an admin audit entry `admin.ai_conversation_read`; if that entry cannot be written, the read is refused with 503 `AUDIT_UNAVAILABLE` and no transcript. It sits behind the existing admin guard (origin check, admin token, `adminAccess()`). Roles with `support`: super_admin, ops, support, city_manager. |
+| `POST /api/<admin-slug>/support/ai/tickets/:ticketId/takeover` and `.../release` | admin with `support:write` | Take over the chat behind a ticket (the AI stops replying; the person's messages go to the ticket), or hand it back. Same scope as the transcript route. Returns `{ ticketId, conversations: [{ id, state, changed }], changed }`. 404 for an unknown or bad id; 409 `TICKET_CLOSED` to take over a closed ticket; 409 `NO_CONVERSATION` for a ticket with no linked conversation. Audited. See [Handover](#handover). |
 
 Reply `kind` values: `answer`, `clarify`, `escalation_offer` (the app shows "Raise a ticket"), `ticket`, `unavailable` (with `retryable`), `notice`.
 
@@ -80,8 +81,8 @@ These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no val
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OPENROUTER_API_KEY` | empty | Existing variable. If empty, the assistant reports itself unavailable; tickets still work. |
-| `AI_SUPPORT_ENABLED` | `true` | Kill switch. `false` returns the "unavailable" reply without calling a model. |
+| `OPENROUTER_API_KEY` | empty | Existing variable. If empty, the assistant reports itself unavailable; tickets still work. The test setup (`tests/no-live-keys.js`) blanks it, so no test can use a developer's real key. |
+| `AI_SUPPORT_ENABLED` | **off in production** (`NODE_ENV=production`), on elsewhere | Kill switch. Production keeps the assistant off until this is set to `true` on purpose. `false` returns the "unavailable" reply without calling a model; tickets still work. |
 | `AI_SUPPORT_MODELS` | empty (falls back to `AI_TEXT_MODELS`) | Comma-separated OpenRouter model slugs, tried in order. |
 | `AI_SUPPORT_TURN_BUDGET_MS` | `18000` | Time limit for one answer across all model calls. It stays under the apps' 20-second request timeout. |
 | `AI_SUPPORT_MAX_TOKENS` | `700` | Maximum tokens per model reply. |
@@ -128,7 +129,17 @@ These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no val
   - an open assistant ticket on the same topic from the last 24 hours is reused;
   - a closed ticket is never silently reopened;
   - concurrent taps are serialised by claiming the conversation first.
-- **Later human takeover.** Setting `handoff.state = 'human_active'` already routes the person's messages to the ticket instead of the model. No admin control sets this yet; that is a later phase.
+- **Human takeover.** In admin, a support agent opens the AI ticket's conversation and taps **Take over the chat**:
+  - `POST /api/<admin-slug>/support/ai/tickets/:ticketId/takeover` sets `handoff.state = 'human_active'` and records who took over (`handoff.by`) and when;
+  - **Hand back to the assistant** (`.../release`) returns it to `ticket_open`.
+
+  Both routes need `support:write` (super_admin, ops, support, city_manager), reach only the conversations linked to that ticket and owned by the person who raised it, and write an admin audit entry (`admin.ai_conversation_takeover`, `admin.ai_conversation_release`). Each posts a notice in the chat, so the person knows who is answering.
+
+  While a conversation is taken over:
+  - the person's messages are added to the open ticket;
+  - the model is never called and nothing is charged against the limits;
+  - a closed ticket cannot be taken over (409 `TICKET_CLOSED`);
+  - if the team resolves or closes the ticket, the assistant answers again, and nothing is ever added to a closed ticket.
 
 ## Generation limits
 
@@ -174,7 +185,7 @@ The app shows the 503 and the daily-limit 429 as a notice with a "Raise a ticket
 - **Late script:** `CLIENT PAUSE ... WRITE` makes the server hold the script past the 1.5 s timeout. The 503 arrives first, the script lands afterwards, and the retry is not charged again, even with an early retry while Redis is still stalled.
 - **Redis stopped:** the server process is killed mid-request. The result is a 503 with no model call; status turns off; the safety reply and `/escalate` keep working; when Redis comes back the client reconnects and messages work again.
 
-It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). Without it the suite is skipped with a warning; `AI_SUPPORT_REDIS_IT=required` makes a missing binary fail instead. In CI, the `server-redis-it` job in `.github/workflows/ci.yml` installs the binary (with the system service stopped) and runs this suite with `AI_SUPPORT_REDIS_IT=required`. The main `server` job has no binary, so the suite skips there.
+It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). Without it the suite is skipped with a warning; `AI_SUPPORT_REDIS_IT=required` makes a missing binary fail instead. In CI, the workflow `.github/workflows/ai-support-redis.yml` (job `server-redis-it`) installs the binary, stops the system service and checks nothing answers on 6379, then runs this suite with `AI_SUPPORT_REDIS_IT=required`. It runs on pushes to `main` and `ashhtech`, on pull requests into `main` and `checkpoint-main*`, and on demand, and is given no secrets. The `server` job in `ci.yml` has no binary, so the suite skips there.
 
 With a real `ready` Redis, the app-wide `rate-limit-redis` limiter also switches on. This is existing behaviour and unchanged.
 
@@ -202,15 +213,16 @@ All changes are additive. No migration is needed, and nothing was run against an
 Run from `server/`:
 
 ```
-npx jest tests/ai-support-provider.test.js tests/ai-support-safety.test.js tests/ai-support-api.test.js tests/ai-support-limiter.test.js tests/ai-support-redis.integration.test.js
+npx jest tests/ai-support-provider.test.js tests/ai-support-safety.test.js tests/ai-support-api.test.js tests/ai-support-limiter.test.js tests/ai-support-redis.integration.test.js tests/ai-support-breaker.test.js
 ```
 
 | Suite | Tests | What is real and what is mocked |
 |---|---|---|
 | `ai-support-provider.test.js` | 14 | Real provider and breaker code; `fetch` is mocked. No OpenRouter call. Covers fallback, the json → plain retry, timeout, the per-call deadline clamp, an invalid, unfunded or forbidden key (401, 402, 403: one call, no retry, breaker closed), an empty reply, a missing key, and the breaker opening on 5xx but not on 429. |
-| `ai-support-safety.test.js` | 39 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. |
-| `ai-support-api.test.js` | 31 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, a read refused when its audit entry cannot be written, admin reply on an AI ticket, and a 120-message transcript. |
+| `ai-support-safety.test.js` | 43 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. |
+| `ai-support-api.test.js` | 35 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, a read refused when its audit entry cannot be written, admin reply on an AI ticket, and a 120-message transcript. |
 | `ai-support-limiter.test.js` | 25 | Real app and MongoDB; the model is mocked. Redis is the in-process mock, which runs the Lua script and stands in for a connected client through `limiter.deps.isReady`. Covers every script failure mode, a hang, the caps with refusals counting nothing, retries, a late script in either order, concurrency and lock release. |
 | `ai-support-redis.integration.test.js` | 12 | The limiter against a real, isolated local `redis-server` (see [Real Redis](#real-redis)). |
+| `ai-support-breaker.test.js` | 5 | The assistant, admin AI and ZappyLens through their real entry points with `fetch` mocked: each feature's outage rests only its own breaker (Lens and admin AI still share theirs, as before). |
 
 The tests have not been run against the real OpenRouter service.

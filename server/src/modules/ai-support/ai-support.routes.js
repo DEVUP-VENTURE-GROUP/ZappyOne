@@ -46,6 +46,9 @@ router.post(
 const adminRouter = express.Router();
 // Only through a ticket: /api/<admin>/support/ai/tickets/:ticketId/conversations
 adminRouter.get('/tickets/:ticketId/conversations', ctrl.adminForTicket);
+// Take over / hand back the chat behind a ticket (support:write: super_admin, ops, support, city_manager).
+adminRouter.post('/tickets/:ticketId/takeover', ctrl.adminTakeover);
+adminRouter.post('/tickets/:ticketId/release', ctrl.adminRelease);
 
 module.exports = router;
 module.exports.adminRouter = adminRouter;

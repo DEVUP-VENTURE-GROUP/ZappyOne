@@ -22,6 +22,8 @@ const { triage } = require('./triage');
 const { redact } = require('./redact');
 
 const MAX_MODEL_CALLS = 3;
+// The assistant's own circuit breaker: its model failures never rest ZappyLens or admin AI ('openrouter').
+const BREAKER_KEY = 'openrouter:ai-support';
 const MAX_TOOL_CALLS = 2;
 
 const UNAVAILABLE_TEXT = 'Sorry, I can\'t answer right now. Please try again in a moment, or raise a ticket and the ZappyOne team will help.';
@@ -82,7 +84,7 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience 
       log.calls += 1;
       out = await completeWithFallback({
         models: config.aiSupport.models, messages, json: true, deadline,
-        maxTokens: config.aiSupport.maxTokens, temperature: 0.2, title: 'ZappyOne Assistant',
+        maxTokens: config.aiSupport.maxTokens, temperature: 0.2, title: 'ZappyOne Assistant', breakerKey: BREAKER_KEY,
       });
     } catch (e) {
       log.error = e.code || 'UNKNOWN';
@@ -139,4 +141,4 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience 
   }));
 }
 
-module.exports = { answerTurn, enabled, UNAVAILABLE_TEXT, DISABLED_TEXT };
+module.exports = { answerTurn, enabled, UNAVAILABLE_TEXT, DISABLED_TEXT, BREAKER_KEY };

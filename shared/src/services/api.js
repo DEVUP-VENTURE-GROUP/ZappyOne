@@ -351,6 +351,8 @@ export const {
   useAdminSupportTicketsQuery,
   useAdminReplyTicketMutation,
   useAdminAiSupportConversationQuery,
+  useAdminAiSupportTakeoverMutation,
+  useAdminAiSupportReleaseMutation,
   useAdminLiveOpsQuery, useAdminStuckJobsQuery,
   // Referrals
   useGetReferralCodeQuery,

@@ -557,3 +557,130 @@ describe('logs', () => {
     spies.forEach((s) => s.mockRestore());
   });
 });
+
+describe('a team member takes over the chat', () => {
+  const limiterKeys = (id, conv) => require('../src/modules/ai-support/limiter').keysFor({ role: 'user', sub: String(id) }, { conversationId: conv, clientMessageId: 'x', now: Date.now() });
+  const redisClient = () => require('../src/config/redis').redis;
+  async function escalated() {
+    const c = await customer(); const h = auth(c._id);
+    const id = await startChat(h);
+    const e = await request(app).post(`/api/ai-support/conversations/${id}/escalate`).set(h).send({ category: 'order' });
+    expect(e.status).toBe(201);
+    return { c, h, id, ticketId: e.body.ticket.id };
+  }
+  const admin = async (role = 'support') => {
+    const tok = await adminToken(role);
+    return { headers: { Authorization: `Bearer ${tok}` }, id: require('jsonwebtoken').decode(tok).sub };
+  };
+  const takeover = (ticketId, headers) => request(app).post(`/api/test-admin/support/ai/tickets/${ticketId}/takeover`).set(headers).send({});
+  const release = (ticketId, headers) => request(app).post(`/api/test-admin/support/ai/tickets/${ticketId}/release`).set(headers).send({});
+
+  test('after a takeover the model is never called: messages go to the ticket, nothing is charged, the person is told', async () => {
+    const { c, h, id, ticketId } = await escalated();
+    const a = await admin();
+    const t = await takeover(ticketId, a.headers);
+    expect(t.status).toBe(200);
+    expect(t.body).toMatchObject({ changed: 1, conversations: [{ id, state: 'human_active', changed: true }] });
+    const conv = await Conversation.findById(id).lean();
+    expect(conv.handoff).toMatchObject({ state: 'human_active' });
+    expect(String(conv.handoff.by)).toBe(String(a.id));
+    // The person sees who is answering now.
+    const view = await request(app).get(`/api/ai-support/conversations/${id}`).set(h);
+    expect(view.body.messages.at(-1)).toMatchObject({ kind: 'notice' });
+    expect(view.body.messages.at(-1).text).toMatch(/team member has joined/);
+    // Their next message: no model, no limiter charge, added to the ticket.
+    model(); // any model call would throw "called more often than the test expected"
+    const before = (await SupportTicket.findById(ticketId).lean()).messages.length;
+    const r = await say(h, id, 'Is anyone there? My repair is late', { clientMessageId: 'after-takeover-1' });
+    expect(r.status).toBe(200);
+    expect(r.body.assistantMessage).toMatchObject({ kind: 'notice' });
+    expect(r.body.assistantMessage.text).toMatch(/added to ticket/);
+    expect(provider.completeWithFallback).not.toHaveBeenCalled();
+    expect(await redisClient().get(limiterKeys(c._id, id).day)).toBeNull();
+    const ticket = await SupportTicket.findById(ticketId).lean();
+    expect(ticket.messages.length).toBe(before + 1);
+    expect(ticket.messages.at(-1)).toMatchObject({ from: 'user', text: 'Is anyone there? My repair is late' });
+    // Audited like any admin action: who, what, which ticket.
+    const AuditLog = require('../src/modules/admin/audit-log.model');
+    const entry = await AuditLog.findOne({ action: 'admin.ai_conversation_takeover', 'target.id': ticketId }).lean();
+    expect(entry.actor).toMatchObject({ kind: 'admin' });
+    expect(String(entry.actor.id)).toBe(String(a.id));
+    // A second takeover changes nothing and adds no second notice.
+    const again = await takeover(ticketId, a.headers);
+    expect(again.body).toMatchObject({ changed: 0, conversations: [{ state: 'human_active', changed: false }] });
+  });
+
+  test('handing back lets the assistant answer again, and is audited', async () => {
+    const { h, id, ticketId } = await escalated();
+    const a = await admin();
+    await takeover(ticketId, a.headers);
+    const r = await release(ticketId, a.headers);
+    expect(r.status).toBe(200);
+    expect(r.body.conversations[0]).toMatchObject({ state: 'ticket_open', changed: true });
+    const conv = await Conversation.findById(id).lean();
+    expect(conv.handoff.by).toBeNull();
+    model({ type: 'answer', message: 'Your ticket is with the team; here is how refunds work.' });
+    const s = await say(h, id, 'how do refunds work?', { clientMessageId: 'after-release-1' });
+    expect(s.status).toBe(200);
+    expect(s.body.assistantMessage.kind).toBe('answer');
+    expect(provider.completeWithFallback).toHaveBeenCalledTimes(1);
+    const AuditLog = require('../src/modules/admin/audit-log.model');
+    expect(await AuditLog.countDocuments({ action: 'admin.ai_conversation_release', 'target.id': ticketId })).toBe(1);
+  });
+
+  test('if the team closes the ticket while it is taken over, the assistant answers again and nothing goes into the closed ticket', async () => {
+    const { h, id, ticketId } = await escalated();
+    const a = await admin();
+    await takeover(ticketId, a.headers);
+    const resolved = await request(app).post(`/api/test-admin/support/${ticketId}/reply`).set(a.headers).send({ text: 'Sorted, closing this.', status: 'resolved' });
+    expect(resolved.status).toBe(200);
+    const before = (await SupportTicket.findById(ticketId).lean()).messages.length;
+    model({ type: 'answer', message: 'Happy to help with anything else.' });
+    const r = await say(h, id, 'one more question about refunds', { clientMessageId: 'after-close-1' });
+    expect(r.status).toBe(200);
+    expect(r.body.assistantMessage.kind).toBe('answer');
+    expect((await SupportTicket.findById(ticketId).lean()).messages.length).toBe(before);
+    expect((await Conversation.findById(id).lean()).handoff.state).toBe('none');
+    // And a closed ticket cannot be taken over.
+    const t = await takeover(ticketId, a.headers);
+    expect(t.status).toBe(409);
+    expect(t.body.code).toBe('TICKET_CLOSED');
+  });
+
+  test('only the support area can take over, only through a ticket, and only the raiser\'s own conversations', async () => {
+    const { c, id, ticketId } = await escalated();
+    const AuditLog = require('../src/modules/admin/audit-log.model');
+    const audits = () => AuditLog.countDocuments({ action: { $in: ['admin.ai_conversation_takeover', 'admin.ai_conversation_release'] }, 'target.id': ticketId });
+    // Roles without support:write, an app user, a pro and no token are all refused; nothing changes.
+    for (const role of ['marketing', 'analyst', 'finance']) {
+      const r = await takeover(ticketId, (await admin(role)).headers);
+      expect([role, r.status]).toEqual([role, 403]);
+    }
+    expect((await takeover(ticketId, auth(c._id))).status).toBe(403);
+    const w = await pro();
+    expect((await takeover(ticketId, auth(w._id, 'worker'))).status).toBe(403);
+    expect((await request(app).post(`/api/test-admin/support/ai/tickets/${ticketId}/takeover`).send({})).status).toBe(401);
+    expect((await Conversation.findById(id).lean()).handoff.state).toBe('ticket_open');
+    expect(await audits()).toBe(0);
+    // Every role with support:write can.
+    for (const role of ['ops', 'city_manager', 'super_admin']) {
+      await release(ticketId, (await admin(role)).headers);
+      const r = await takeover(ticketId, (await admin(role)).headers);
+      expect([role, r.status]).toEqual([role, 200]);
+    }
+    // Unknown, bad and form tickets.
+    const a = await admin();
+    expect((await takeover(new mongoose.Types.ObjectId(), a.headers)).status).toBe(404);
+    expect((await takeover('not-an-id', a.headers)).status).toBe(404);
+    const form = await request(app).post('/api/support').set(auth(c._id)).send({ category: 'other', subject: 'Form ticket', description: 'Raised from the form, not the assistant' });
+    const f = await takeover(form.body.ticket._id, a.headers);
+    expect(f.status).toBe(409);
+    expect(f.body.code).toBe('NO_CONVERSATION');
+    // A ticket whose link points at someone else's conversation cannot take that conversation over.
+    const other = await escalated();
+    const forged = await SupportTicket.create({ raisedBy: { kind: 'user', id: c._id }, category: 'other', subject: 'forged', description: 'x', source: 'ai_assistant', aiConversationId: other.id, slaDeadline: new Date(Date.now() + 3600e3) });
+    const g = await takeover(forged._id, a.headers);
+    expect(g.status).toBe(409);
+    expect((await Conversation.findById(other.id).lean()).handoff.state).toBe('ticket_open');
+  });
+});

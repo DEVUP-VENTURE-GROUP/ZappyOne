@@ -123,7 +123,12 @@ async function send(ctx, id, { text, clientMessageId = null }) {
     }
 
     const clean = redact(text);
-    const handedOver = locked.handoff?.state === 'human_active';
+    let handedOver = locked.handoff?.state === 'human_active';
+    if (handedOver && !(await escalation.openTicketOf(ctx, locked))) {
+      // The team resolved or closed the ticket: the assistant answers again, and nothing goes into a closed ticket.
+      await Conversation.updateOne({ _id: conv._id, 'handoff.state': 'human_active' }, { $set: { 'handoff.state': 'none', 'handoff.by': null, 'handoff.at': new Date() } });
+      handedOver = false;
+    }
     const callsModel = !handedOver && enabled() && !triage(clean.text, ctx);
     // No model call without a reservation; a retry of the same message reuses its reservation.
     if (callsModel) await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
@@ -201,16 +206,23 @@ async function escalate(ctx, id, body) {
  * Returns the conversation that opened the ticket and any later ones whose
  * handover was added to it. Names and phones stay on the ticket, not here.
  */
-async function adminForTicket(ticketId) {
+/**
+ * A ticket and the filter for the assistant conversations behind it: those linked to the ticket
+ * AND owned by the person who raised it, even if a link were ever wrong. 404 for a bad or unknown id.
+ */
+async function ticketScope(ticketId) {
   if (!mongoose.isValidObjectId(ticketId)) throw notFound();
   const SupportTicket = require('../engagement/support-ticket.model');
-  const ticket = await SupportTicket.findById(ticketId).select('aiConversationId raisedBy').lean();
+  const ticket = await SupportTicket.findById(ticketId).select('aiConversationId raisedBy status').lean();
   if (!ticket) throw Object.assign(new Error('Ticket not found'), { status: 404 });
   const or = [{ ticketId: ticket._id }];
   if (ticket.aiConversationId) or.push({ _id: ticket.aiConversationId });
-  // Only the ticket raiser's own conversations, even if a link were ever wrong.
-  const convs = await Conversation.find({ $or: or, 'owner.kind': ticket.raisedBy.kind, 'owner.id': ticket.raisedBy.id })
-    .sort({ createdAt: 1 }).limit(10).lean();
+  return { ticket, filter: { $or: or, 'owner.kind': ticket.raisedBy.kind, 'owner.id': ticket.raisedBy.id } };
+}
+
+async function adminForTicket(ticketId) {
+  const { ticket, filter } = await ticketScope(ticketId);
+  const convs = await Conversation.find(filter).sort({ createdAt: 1 }).limit(10).lean();
   return {
     ticketId: ticket._id,
     conversations: await Promise.all(convs.map(async (c) => {
@@ -223,4 +235,40 @@ async function adminForTicket(ticketId) {
   };
 }
 
-module.exports = { status, list, create, get, send, escalate, adminForTicket, AUDIENCE, DISCLOSURE, SUGGESTIONS };
+/**
+ * Admin (support area, write): a team member takes over the conversations behind a ticket, or hands
+ * them back to the assistant. Same scope as adminForTicket. While taken over, the person's messages go
+ * to the ticket and the model is never called (send). Each changed conversation gets a notice, so the
+ * person knows who is answering. Returns the conversations and their new state.
+ */
+async function adminSetHandover(ticketId, adminId, takeOver) {
+  const { ticket, filter } = await ticketScope(ticketId);
+  const closed = escalation.CLOSED.includes(ticket.status);
+  if (takeOver && closed) throw Object.assign(new Error('This ticket is closed. Reopen it before taking over the chat.'), { status: 409, code: 'TICKET_CLOSED' });
+  const convs = await Conversation.find(filter).sort({ createdAt: 1 }).limit(10).lean();
+  if (!convs.length) throw Object.assign(new Error('No assistant conversation is linked to this ticket.'), { status: 409, code: 'NO_CONVERSATION' });
+
+  const ref = escalation.ticketRef(ticket._id);
+  // 'creating' is left alone: a ticket is being raised for it right now.
+  const from = takeOver ? { $in: ['none', 'offered', 'ticket_open'] } : 'human_active';
+  const set = takeOver
+    ? { 'handoff.state': 'human_active', 'handoff.by': adminId, 'handoff.at': new Date() }
+    : { 'handoff.state': closed ? 'none' : 'ticket_open', 'handoff.by': null, 'handoff.at': new Date() };
+  const text = takeOver
+    ? `A ZappyOne team member has joined. Your messages now go to them in ticket ${ref}; the assistant will not reply until they hand back.`
+    : `The ZappyOne Assistant is answering again.${closed ? '' : ` Ticket ${ref} stays open with the team.`}`;
+
+  const out = [];
+  for (const c of convs) {
+    const done = await Conversation.findOneAndUpdate(
+      { _id: c._id, 'handoff.state': from },
+      { $set: { ...set, ...(takeOver && !c.ticketId ? { ticketId: ticket._id } : {}), lastMessageAt: new Date() }, $inc: { messageCount: 1 } },
+      { new: true },
+    ).lean();
+    if (done) await Message.create({ conversationId: c._id, owner: c.owner, role: 'assistant', kind: 'notice', text });
+    out.push({ id: c._id, state: (done || c).handoff?.state || 'none', changed: Boolean(done) });
+  }
+  return { ticketId: ticket._id, conversations: out, changed: out.filter((x) => x.changed).length };
+}
+
+module.exports = { status, list, create, get, send, escalate, adminForTicket, adminSetHandover, AUDIENCE, DISCLOSURE, SUGGESTIONS };

@@ -180,3 +180,33 @@ describe('AI limiter readiness (the real check, not stubbed)', () => {
     expect(limiter.istDate(Date.parse('2026-12-06T18:31:00Z'))).toBe('2026-12-07');
   });
 });
+
+describe('production keeps the assistant off until it is switched on on purpose', () => {
+  // Loads config afresh with these variables (undefined = unset) and puts the environment back afterwards.
+  function enabledWith(vars) {
+    const before = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    for (const [k, v] of Object.entries(vars)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    let cfg;
+    try { jest.isolateModules(() => { cfg = require('../src/config'); }); } finally {
+      for (const [k, v] of Object.entries(before)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    }
+    return cfg.aiSupport.enabled;
+  }
+  test('unset in production: off', () => {
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: undefined })).toBe(false);
+  });
+  test('production switches it on only when told to', () => {
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: 'true' })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: '1' })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'production', AI_SUPPORT_ENABLED: 'false' })).toBe(false);
+  });
+  test('development and test keep the old default (on), and false still switches it off', () => {
+    expect(enabledWith({ NODE_ENV: 'development', AI_SUPPORT_ENABLED: undefined })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'test', AI_SUPPORT_ENABLED: undefined })).toBe(true);
+    expect(enabledWith({ NODE_ENV: 'development', AI_SUPPORT_ENABLED: '0' })).toBe(false);
+  });
+  test('an empty AI key is accepted and means AI is off (tests blank the developer\'s key)', () => {
+    expect(process.env.OPENROUTER_API_KEY).toBe('');
+    expect(require('../src/config').ai.apiKey).toBe('');
+  });
+});

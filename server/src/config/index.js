@@ -85,11 +85,13 @@ const schema = Joi.object({
   SMS_PROVIDER_KEY: Joi.string().default(''),
   SMS_FROM: Joi.string().default('ZAPPY'),
   // ZappyLens — visual service search via OpenRouter (OpenAI-compatible gateway)
-  OPENROUTER_API_KEY:        Joi.string().default(''),   // empty → Lens disabled (503)
+  OPENROUTER_API_KEY:        Joi.string().allow('').default(''),   // empty → AI off: Lens 503, assistant unavailable, admin AI null (tests blank it)
   // Text models for admin analysis, tried in order; free ones by default (comma-separated).
   AI_TEXT_MODELS:            Joi.string().default('nvidia/nemotron-3-super-120b-a12b:free,openrouter/free'),
   // ZappyOne Assistant (ai-support): the AI help chat for customers and pros. Uses OPENROUTER_API_KEY.
-  AI_SUPPORT_ENABLED:        Joi.boolean().truthy('1').falsy('0').default(true),     // kill switch; false → the chat says it is unavailable and offers a ticket
+  // Kill switch; false → the chat says it is unavailable and offers a ticket. Unset: OFF in production
+  // (NODE_ENV=production) until someone sets it to true on purpose; on elsewhere (development, test).
+  AI_SUPPORT_ENABLED:        Joi.boolean().truthy('1').falsy('0').optional(),
   AI_SUPPORT_MODELS:         Joi.string().allow('').default(''),                     // comma-separated OpenRouter slugs, tried in order; empty → AI_TEXT_MODELS
   AI_SUPPORT_TURN_BUDGET_MS: Joi.number().min(3000).max(28000).default(18000),       // whole answer, all model calls (app requests time out at 20 s)
   AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
@@ -196,7 +198,7 @@ module.exports = {
     textModels: env.AI_TEXT_MODELS.split(',').map((m) => m.trim()).filter(Boolean),
   },
   aiSupport: {
-    enabled:      env.AI_SUPPORT_ENABLED,
+    enabled:      env.AI_SUPPORT_ENABLED ?? env.NODE_ENV !== 'production',
     models:       (env.AI_SUPPORT_MODELS || env.AI_TEXT_MODELS).split(',').map((m) => m.trim()).filter(Boolean),
     turnBudgetMs: env.AI_SUPPORT_TURN_BUDGET_MS,
     maxTokens:    env.AI_SUPPORT_MAX_TOKENS,

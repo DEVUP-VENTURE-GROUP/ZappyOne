@@ -32,4 +32,15 @@ module.exports = {
     }
     return res.json(out);
   }),
+  // A team member takes over the chat behind a ticket, or hands it back to the assistant (audited like any admin action).
+  adminTakeover: wrap(async (req, res) => {
+    const out = await svc.adminSetHandover(req.params.ticketId, req.auth.sub, true);
+    await require('../admin/audit.service').fromRequest(req, 'admin.ai_conversation_takeover', { kind: 'ticket', id: req.params.ticketId }, null, { changed: out.changed });
+    res.json(out);
+  }),
+  adminRelease: wrap(async (req, res) => {
+    const out = await svc.adminSetHandover(req.params.ticketId, req.auth.sub, false);
+    await require('../admin/audit.service').fromRequest(req, 'admin.ai_conversation_release', { kind: 'ticket', id: req.params.ticketId }, null, { changed: out.changed });
+    res.json(out);
+  }),
 };

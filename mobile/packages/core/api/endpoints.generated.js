@@ -1092,6 +1092,15 @@ export function endpoints(b, { adminApiPath }) {
     }),
     // The assistant conversations behind one support ticket (support area); never by conversation id.
     adminAiSupportConversation: b.query({ query: (ticketId) => adminApiPath(`/support/ai/tickets/${ticketId}/conversations`) }),
+    // A team member takes over the assistant chat behind a ticket (the AI stops replying), or hands it back.
+    adminAiSupportTakeover: b.mutation({
+      query: (ticketId) => ({ url: adminApiPath(`/support/ai/tickets/${ticketId}/takeover`), method: 'POST', body: {} }),
+      invalidatesTags: ['SupportTickets'],
+    }),
+    adminAiSupportRelease: b.mutation({
+      query: (ticketId) => ({ url: adminApiPath(`/support/ai/tickets/${ticketId}/release`), method: 'POST', body: {} }),
+      invalidatesTags: ['SupportTickets'],
+    }),
     adminReplyTicket: b.mutation({
       query: ({ id, ...body }) => ({ url: adminApiPath(`/support/${id}/reply`), method: 'POST', body }),
       invalidatesTags: ['SupportTickets'],

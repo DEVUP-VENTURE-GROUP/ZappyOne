@@ -15,6 +15,10 @@ const config = require('../../config');
 const breaker = require('../../core/resilience/breaker');
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+// Circuit breaker names (core/resilience/breaker). Admin AI keeps the shared 'openrouter' breaker,
+// which ZappyLens also uses; a feature that passes its own `breakerKey` rests on its own failures
+// only, so its outage cannot pause the others and theirs cannot pause it.
+const BREAKER = 'openrouter';
 
 class ProviderError extends Error {
   constructor(code, message, { status = null, retryable = false } = {}) {
@@ -35,7 +39,7 @@ const openrouter = {
    * `response_format: json_object`); callers still parse defensively because
    * not every routed provider honours it.
    */
-  async complete({ model, messages, maxTokens = 800, temperature = 0.2, json = false, timeoutMs = 15000, title = 'ZappyOne' }) {
+  async complete({ model, messages, maxTokens = 800, temperature = 0.2, json = false, timeoutMs = 15000, title = 'ZappyOne', breakerKey = BREAKER }) {
     if (!openrouter.enabled()) throw new ProviderError('UNAVAILABLE', 'AI is not configured');
     const body = {
       model,
@@ -49,7 +53,7 @@ const openrouter = {
 
     let res;
     try {
-      res = await breaker.fetchVia('openrouter', OPENROUTER_URL, {
+      res = await breaker.fetchVia(breakerKey, OPENROUTER_URL, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${config.ai.apiKey}`,
@@ -115,4 +119,4 @@ async function completeWithFallback({ provider = 'openrouter', models, deadline 
   throw last || new ProviderError('UNAVAILABLE', 'No model configured');
 }
 
-module.exports = { ProviderError, getProvider, completeWithFallback, PROVIDERS };
+module.exports = { ProviderError, getProvider, completeWithFallback, PROVIDERS, BREAKER };

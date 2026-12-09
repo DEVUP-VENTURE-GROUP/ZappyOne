@@ -123,12 +123,16 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
  * message goes into the ticket instead of to the model.
  */
 async function forwardToTicket(ctx, conv, text) {
-  const ticket = conv.ticketId
-    ? await SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub })
-    : null;
+  const ticket = await openTicketOf(ctx, conv);
   if (!ticket) return null;
   await addToTicket(ticket, ctx, text);
   return ticket;
 }
 
-module.exports = { escalate, forwardToTicket, ticketRef, transcript };
+/** The conversation's ticket, if it is still open and raised by this person; otherwise null. Never a closed one. */
+function openTicketOf(ctx, conv) {
+  if (!conv.ticketId) return null;
+  return SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } });
+}
+
+module.exports = { escalate, forwardToTicket, openTicketOf, ticketRef, transcript, CLOSED };

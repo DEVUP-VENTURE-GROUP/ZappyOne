@@ -1,0 +1,50 @@
+name: AI support · real Redis
+
+# The ZappyOne Assistant's generation limiter (server/src/modules/ai-support/limiter.js) against a
+# REAL Redis. Its own workflow, so it can run on pushes to the CP1 branch (ashhtech) without running
+# every CI job there; ci.yml, its jobs and its deploy are unchanged.
+#
+# The test starts its own redis-server on 127.0.0.1 at a random port with no persistence, then pauses
+# it, kills it mid-request and restarts it, so it needs the binary, not a service container. It never
+# reads REDIS_URL, and this workflow is given no secrets. It deploys nothing.
+on:
+  push:
+    branches: [main, ashhtech]
+  pull_request:
+    branches: [main, 'checkpoint-main', 'checkpoint-main-*']
+  workflow_dispatch:
+
+concurrency:
+  group: ai-support-redis-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  server-redis-it:
+    name: Server · AI limiter on a real Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - run: npm ci
+      - name: Install the redis-server binary (the system service is stopped, so nothing listens on 6379)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends redis-server
+          sudo systemctl disable --now redis-server || true
+          if redis-cli -p 6379 ping >/dev/null 2>&1; then echo "::error::the system Redis is still answering on 6379"; exit 1; fi
+          redis-server --version
+      - name: Real-Redis integration test (fails, rather than skips, without redis-server)
+        env:
+          AI_SUPPORT_REDIS_IT: required
+        run: npx jest tests/ai-support-redis.integration.test.js

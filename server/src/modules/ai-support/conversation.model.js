@@ -11,8 +11,10 @@ const mongoose = require('mongoose');
  *   offered     the assistant suggested a ticket (category/summary/priority kept for it)
  *   creating    a ticket is being opened right now (guards a double tap)
  *   ticket_open a ticket exists (`ticketId`); the assistant still answers, never opens another
- *   human_active a team member has taken over: messages go to the ticket, not the model
- *                (set by a later admin takeover phase; the chat already honours it)
+ *   human_active a team member has taken over (admin "take over" on the ticket, `by`):
+ *                messages go to the open ticket, never to the model. If the ticket is
+ *                resolved or closed, the assistant answers again (ai-support.service).
+ *                The admin "hand back" returns it to ticket_open.
  */
 const HANDOFF_STATES = ['none', 'offered', 'creating', 'ticket_open', 'human_active'];
 const OWNER_KINDS = ['user', 'worker', 'shop', 'event_partner'];
@@ -33,6 +35,7 @@ const conversationSchema = new mongoose.Schema(
       summary: { type: String, maxlength: 200, default: null },
       priority: { type: String, enum: ['low', 'normal', 'high', 'urgent'], default: 'normal' },
       at: { type: Date, default: null },
+      by: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin', default: null }, // the team member who took over
     },
     ticketId: { type: mongoose.Schema.Types.ObjectId, ref: 'SupportTicket', default: null },
 
