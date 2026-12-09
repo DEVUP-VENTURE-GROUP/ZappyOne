@@ -206,6 +206,7 @@ export const useAdminReplyTicketMutation = h.useAdminReplyTicketMutation;
 export const useAdminAiSupportConversationQuery = h.useAdminAiSupportConversationQuery;
 export const useAdminAiSupportTakeoverMutation = h.useAdminAiSupportTakeoverMutation;
 export const useAdminAiSupportReleaseMutation = h.useAdminAiSupportReleaseMutation;
+export const useAdminAiSupportUsageQuery = h.useAdminAiSupportUsageQuery;
 export const useAdminLiveOpsQuery = h.useAdminLiveOpsQuery;
 export const useAdminStuckJobsQuery = h.useAdminStuckJobsQuery;
 export const useGetReferralCodeQuery = h.useGetReferralCodeQuery;

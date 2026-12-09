@@ -162,7 +162,8 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
         }
         // Nothing was saved: the message stays, marked, for a retry with the same id.
         setPending((p) => p.map((x) => (x.clientMessageId === clientMessageId ? { ...x, failed: true } : x)));
-        if (code === 'AI_LIMITER_UNAVAILABLE') setBlocked(t('assistant.limiterDown', 'The assistant is unavailable right now. You can raise a ticket and the ZappyOne team will help.'));
+        if (code === 'AI_LIMITER_UNAVAILABLE' || code === 'AI_BUDGET_UNAVAILABLE') setBlocked(t('assistant.limiterDown', 'The assistant is unavailable right now. You can raise a ticket and the ZappyOne team will help.'));
+        else if (code === 'AI_BUDGET_EXHAUSTED') setBlocked(t('assistant.budgetReached', 'The assistant has reached its limit for today. You can raise a ticket and the ZappyOne team will help.'));
         else if (code === 'AI_DAILY_LIMIT') setBlocked(t('assistant.dailyLimit', 'You have sent a lot of messages today. Raise a ticket, or try again tomorrow.'));
         else toast.error(errText(err, t('assistant.sendFailed', 'Not sent. Tap the message to try again.')));
       }

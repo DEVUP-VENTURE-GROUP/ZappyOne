@@ -1101,6 +1101,8 @@ export function endpoints(b, { adminApiPath }) {
       query: (ticketId) => ({ url: adminApiPath(`/support/ai/tickets/${ticketId}/release`), method: 'POST', body: {} }),
       invalidatesTags: ['SupportTickets'],
     }),
+    // Assistant token use and estimated cost per day and month, and today's platform-wide budget (counts only).
+    adminAiSupportUsage: b.query({ query: (days = 31) => adminApiPath(`/support/ai/usage?days=${days}`) }),
     adminReplyTicket: b.mutation({
       query: ({ id, ...body }) => ({ url: adminApiPath(`/support/${id}/reply`), method: 'POST', body }),
       invalidatesTags: ['SupportTickets'],

@@ -353,6 +353,7 @@ export const {
   useAdminAiSupportConversationQuery,
   useAdminAiSupportTakeoverMutation,
   useAdminAiSupportReleaseMutation,
+  useAdminAiSupportUsageQuery,
   useAdminLiveOpsQuery, useAdminStuckJobsQuery,
   // Referrals
   useGetReferralCodeQuery,

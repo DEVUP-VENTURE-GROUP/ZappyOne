@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useAdminSupportTicketsQuery, useAdminReplyTicketMutation, useAdminAiSupportConversationQuery, useAdminAiSupportTakeoverMutation, useAdminAiSupportReleaseMutation } from '@shared/services/api';
 import { SectionHeader, Card, PageLoader, Pagination, StatusBadge, Th, Td } from '../../ui/kit';
+import AiUsage from './AiUsage';
 import { MessageSquare, Send, Loader2, ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 
 const PRIORITIES = { urgent: 'bg-red-100 text-red-700', high: 'bg-orange-100 text-orange-700', normal: 'bg-slate-100 text-slate-600', low: 'bg-green-100 text-green-700' };
@@ -212,6 +213,8 @@ export default function Support() {
         title="Support and feedback"
         subtitle={`${data?.total || 0} conversations from customers and partners: complaints, feature requests and help. Open one to reply; they get a push.`}
       />
+
+      <AiUsage />
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">
