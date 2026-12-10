@@ -51,6 +51,11 @@ export function ProviderRepairSetupPage() {
   const lineName = (v: string) => (services?.items as { vertical: string; name: string }[] | undefined)?.find((i) => i.vertical === v)?.name || v.replace(/_/g, ' ');
   const isShop = onboarding?.providerKind === 'shop';
   const home = isShop ? '/shop' : '/worker';
+  // Timings are part of a shop's details (setup step one); asked here only for a shop that never gave them, decided once so the steps do not shift mid-way.
+  const [askHours, setAskHours] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (onboarding && askHours === null) setAskHours(isShop && !onboarding.profile?.hours?.length);
+  }, [onboarding, askHours, isShop]);
 
   const others = useMemo(() => ((onboarding?.enrolments || []) as Enrolment[])
     .filter((e) => e.status === 'approved' && !e.line?.repairVertical)
@@ -100,12 +105,12 @@ export function ProviderRepairSetupPage() {
   // Android back steps back through the setup before leaving it.
   useFocusEffect(useCallback(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-      const prev = !other ? previousOf(step, isShop, !!work?.menu) : undefined;
+      const prev = !other ? previousOf(step, !!askHours, !!work?.menu) : undefined;
       if (prev) setStep(prev); else leave();
       return true;
     });
     return () => sub.remove();
-  }, [step, other, isShop, leave, work?.menu]));
+  }, [step, other, askHours, leave, work?.menu]));
 
   function switchTab(t: string) { setTab(t); setBrandCodes(null); setStep('brands'); }
 
@@ -140,7 +145,7 @@ export function ProviderRepairSetupPage() {
             ))}
           </ScrollView>
         ) : null}
-        {!other ? <StepRail steps={stepsFor(isShop, !!work?.menu)} current={step} done={done} onJump={setStep} /> : null}
+        {!other ? <StepRail steps={stepsFor(!!askHours, !!work?.menu)} current={step} done={done} onJump={setStep} /> : null}
       </View>
 
       <View style={styles.flex}>
@@ -148,11 +153,11 @@ export function ProviderRepairSetupPage() {
           <>
             {/* Menu services choose their inspection fee too: every service needs one. */}
             {step === 'menu' ? <MenuEditor key={active} vertical={active} top={<InspectionFeeCard vertical={active} />} onNext={() => setStep('area')} /> : null}
-            {step === 'brands' && brandCodes !== null && !work?.menu ? <BrandsStep key={active} vertical={active} selected={brandCodes} onChange={setBrandCodes} onNext={() => setStep('work')} /> : null}
+            {step === 'brands' && brandCodes !== null && !work?.menu ? <BrandsStep key={active} vertical={active} selected={brandCodes} fresh={!work?.brands?.length} onChange={setBrandCodes} onNext={() => setStep('work')} /> : null}
             {step === 'work' ? <WorkStep key={active} vertical={active} cityCode={cityCode} brandCodes={brandCodes || []} onBack={() => setStep('brands')} onNext={() => setStep('area')} /> : null}
-            {step === 'area' ? <AreaStep key={active} vertical={active} profile={onboarding?.profile} onBack={() => setStep(work?.menu ? 'menu' : 'work')} onNext={() => (isShop ? setStep('hours') : work?.menu ? finish() : setStep('pricing'))} onCity={setCityCode} /> : null}
+            {step === 'area' ? <AreaStep key={active} vertical={active} profile={onboarding?.profile} onBack={() => setStep(work?.menu ? 'menu' : 'work')} onNext={() => (askHours ? setStep('hours') : work?.menu ? finish() : setStep('pricing'))} onCity={setCityCode} /> : null}
             {step === 'hours' && isShop ? <HoursStep profile={onboarding?.profile} onBack={() => setStep('area')} onNext={() => (work?.menu ? finish() : setStep('pricing'))} /> : null}
-            {step === 'pricing' ? <PricingStep key={active} vertical={active} isShop={isShop} onBack={() => setStep(isShop ? 'hours' : 'area')} onNext={finish} /> : null}
+            {step === 'pricing' ? <PricingStep key={active} vertical={active} isShop={isShop} onBack={() => setStep(askHours ? 'hours' : 'area')} onNext={finish} /> : null}
           </>
         )}
       </View>
