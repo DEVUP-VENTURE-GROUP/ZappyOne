@@ -15,11 +15,13 @@ interface Step { key: string; label: string; hint?: string; done: boolean; waiti
 export function SetupJourney({ full = false }: { full?: boolean }) {
   const router = useRouter();
   const { data } = useProviderSetupJourneyQuery(undefined);
-  if (!data || (data.complete && !full)) return null;
+  if (!data) return null;
   const go = (path: string) => router.push(providerPath(path) as never);
+  const pay = data.pay as Step | null | undefined;
+  // Set up and approved but no UPI ID: customers can only pay cash, so that one reminder stays on the home.
+  if (data.complete && !full) return pay && !pay.done ? <PayNudge pay={pay} onOpen={() => go(pay.path)} /> : null;
   const steps = data.steps as Step[];
   const open = data.next?.key;
-  const pay = data.pay as Step | null | undefined;
   return (
     <Appear>
       <View style={styles.card}>
@@ -55,18 +57,22 @@ export function SetupJourney({ full = false }: { full?: boolean }) {
             </View>
           );
         })}
-        {pay && !pay.done ? (
-          <Pressable onPress={() => go(pay.path)} accessibilityRole="button" style={styles.pay}>
-            <Wallet size={18} color={slate[500]} />
-            <View style={styles.flex}>
-              <Text variant="bodySmall" weight="semibold">{pay.label} <Text variant="bodySmall" color={ink[400]}>· optional</Text></Text>
-              <Text variant="caption" color={ink[500]}>{pay.hint}</Text>
-            </View>
-            <ArrowRight size={15} color={slate[400]} />
-          </Pressable>
-        ) : null}
+        {pay && !pay.done ? <PayNudge pay={pay} onOpen={() => go(pay.path)} /> : null}
       </View>
     </Appear>
+  );
+}
+
+function PayNudge({ pay, onOpen }: { pay: Step; onOpen: () => void }) {
+  return (
+    <Pressable onPress={onOpen} accessibilityRole="button" style={styles.pay}>
+      <Wallet size={18} color={slate[500]} />
+      <View style={styles.flex}>
+        <Text variant="bodySmall" weight="semibold">{pay.label} <Text variant="bodySmall" color={ink[400]}>· optional</Text></Text>
+        <Text variant="caption" color={ink[500]}>{pay.hint}</Text>
+      </View>
+      <ArrowRight size={15} color={slate[400]} />
+    </Pressable>
   );
 }
 

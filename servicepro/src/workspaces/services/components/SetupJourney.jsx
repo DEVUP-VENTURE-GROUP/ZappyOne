@@ -9,7 +9,9 @@ export default function SetupJourney({ full = false }) {
   const nav = useNavigate();
   const t = useT();
   const { data } = useProviderSetupJourneyQuery();
-  if (!data || (data.complete && !full)) return null;
+  if (!data) return null;
+  // Set up and approved but no UPI ID: customers can only pay cash, so that one reminder stays on the home.
+  if (data.complete && !full) return data.pay && !data.pay.done ? <PayNudge pay={data.pay} onOpen={() => nav(data.pay.path)} t={t} className="mb-4" /> : null;
   const pct = Math.round((data.done / data.total) * 100);
   const open = data.next?.key;
   return (
@@ -59,16 +61,20 @@ export default function SetupJourney({ full = false }) {
         })}
       </ol>
 
-      {data.pay && !data.pay.done && (
-        <button type="button" onClick={() => nav(data.pay.path)} className="mt-3 flex w-full items-center gap-3 rounded-xl border border-dashed border-slate-300 px-3 py-2.5 text-left hover:border-zappy-300">
-          <Wallet size={18} className="shrink-0 text-slate-500" />
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13.5px] font-semibold text-ink-800">{t('sp.add_your_upi_id', data.pay.label)} <span className="font-normal text-ink-400">· {t('sp.optional', 'optional')}</span></span>
-            <span className="block text-[12px] text-ink-500">{t('sp.journey_upi_hint', data.pay.hint)}</span>
-          </span>
-          <ArrowRight size={15} className="text-slate-400" />
-        </button>
-      )}
+      {data.pay && !data.pay.done && <PayNudge pay={data.pay} onOpen={() => nav(data.pay.path)} t={t} className="mt-3" />}
     </motion.section>
+  );
+}
+
+function PayNudge({ pay, onOpen, t, className = '' }) {
+  return (
+    <button type="button" onClick={onOpen} className={`flex w-full items-center gap-3 rounded-xl border border-dashed border-slate-300 bg-white px-3 py-2.5 text-left hover:border-zappy-300 ${className}`}>
+      <Wallet size={18} className="shrink-0 text-slate-500" />
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13.5px] font-semibold text-ink-800">{t('sp.add_your_upi_id', pay.label)} <span className="font-normal text-ink-400">· {t('sp.optional', 'optional')}</span></span>
+        <span className="block text-[12px] text-ink-500">{t('sp.journey_upi_hint', pay.hint)}</span>
+      </span>
+      <ArrowRight size={15} className="text-slate-400" />
+    </button>
   );
 }

@@ -50,3 +50,15 @@ test('a new shop starts at its profile, then waits on review, then sets prices a
   j = await journey(shop._id);
   expect(j).toMatchObject({ complete: true, done: 5 });
 });
+
+test('a started, a sent-back and a rejected ID each say what to do', async () => {
+  const shop = await Shop.create({ businessName: 'Sana Salon', ownerName: 'Sana', phone: '9000000302', isActive: true, kyc: { status: 'rejected' } });
+  await models.ProviderEnrolment.create({ providerKind: 'shop', shopId: shop._id, domainCode: 'beauty_care', lineCode: 'salon_at_home', status: 'draft' });
+  let j = await journey(shop._id);
+  expect(j.steps.find((s) => s.key === 'id')).toMatchObject({ done: false, waiting: false, hint: expect.stringMatching(/^Sent back/) });
+  expect(j.steps.find((s) => s.key === 'services').hint).toMatch(/^Started/);
+
+  await models.ProviderEnrolment.updateOne({ shopId: shop._id }, { $set: { status: 'rejected' } });
+  j = await journey(shop._id);
+  expect(j.steps.find((s) => s.key === 'services')).toMatchObject({ done: false, waiting: false, hint: expect.stringMatching(/^Sent back/) });
+});

@@ -75,7 +75,7 @@ async function setupJourney(shopId) {
   const steps = [
     { key: 'profile', label: 'Your details', hint: 'Shop name, address, photo and timings', done: !detailsLeft.length, path: detailsLeft[0]?.path || '/shop/profile', items: details },
     { key: 'id', label: 'Verify your ID', hint: kyc === 'rejected' ? 'Sent back: open it to see why and send again' : 'Aadhaar, PAN and a selfie, only once', done: kyc === 'approved', waiting: kyc === 'pending_review', path: '/shop/kyc' },
-    { key: 'services', label: 'Pick your work', hint: 'The services you do', done: has(['approved']), waiting: !has(['approved']) && has(['pending_review']), path: '/provider/onboarding' },
+    { key: 'services', label: 'Pick your work', hint: has(['approved', 'pending_review']) ? 'The services you do' : has(['rejected']) ? 'Sent back: open it to see why and send again' : has(['draft']) ? 'Started: finish and send it' : 'The services you do', done: has(['approved']), waiting: !has(['approved']) && has(['pending_review']), path: '/provider/onboarding' },
     { key: 'prices', label: 'Set your prices', hint: 'Suggested prices are filled in for you', done: !!priced, path: '/provider/services' },
     { key: 'area', label: 'Where you work', hint: 'Your area on the map', done: !!area, path: '/provider/services' },
   ];
