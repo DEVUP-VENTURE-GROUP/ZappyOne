@@ -67,17 +67,23 @@ async function setupJourney(shopId) {
     Shop.findById(shopId).select(`${LIVE_FIELDS} kyc.status`).lean(),
   ]);
   const has = (st) => enrolments.some((e) => st.includes(e.status));
+  const kyc = shop?.kyc?.status;
+  // In the order each step depends on the last: a service is refused until the details are in, and the ID given once is carried into every service.
+  const details = profile.items.filter((i) => !i.optional && i.key !== 'kyc');
+  const detailsLeft = details.filter((i) => !i.done);
+  const upi = profile.items.find((i) => i.key === 'upi');
   const steps = [
-    { key: 'profile', label: 'Profile complete', done: profile.complete, path: profile.missing[0]?.path || '/shop/profile' },
-    { key: 'services', label: 'Choose your services', done: has(['pending_review', 'approved']), path: '/provider/onboarding' },
-    { key: 'approved', label: 'ZappyOne checks your documents', done: has(['approved']) && shop?.kyc?.status === 'approved', waiting: (!has(['approved']) && has(['pending_review'])) || shop?.kyc?.status === 'pending_review', path: '/provider/onboarding' },
-    { key: 'prices', label: 'Set your work and prices', done: !!priced, path: '/provider/services' },
-    { key: 'area', label: 'Where you work', done: !!area, path: '/provider/services' },
+    { key: 'profile', label: 'Your details', hint: 'Shop name, address, photo and timings', done: !detailsLeft.length, path: detailsLeft[0]?.path || '/shop/profile', items: details },
+    { key: 'id', label: 'Verify your ID', hint: kyc === 'rejected' ? 'Sent back: open it to see why and send again' : 'Aadhaar, PAN and a selfie, only once', done: kyc === 'approved', waiting: kyc === 'pending_review', path: '/shop/kyc' },
+    { key: 'services', label: 'Pick your work', hint: 'The services you do', done: has(['approved']), waiting: !has(['approved']) && has(['pending_review']), path: '/provider/onboarding' },
+    { key: 'prices', label: 'Set your prices', hint: 'Suggested prices are filled in for you', done: !!priced, path: '/provider/services' },
+    { key: 'area', label: 'Where you work', hint: 'Your area on the map', done: !!area, path: '/provider/services' },
   ];
   const live = isLive(shop);
   const next = steps.find((st) => !st.done && !st.waiting) || null;
   const done = steps.filter((st) => st.done).length;
-  return { live, complete: done === steps.length, steps, next, done, total: steps.length };
+  const pay = upi ? { key: 'upi', label: 'Add your UPI ID', hint: 'Customers pay you here; without it, cash only', done: upi.done, path: upi.path, optional: true } : null;
+  return { live, complete: done === steps.length, steps, next, done, total: steps.length, pay };
 }
 
 module.exports = { profileStatus, setupJourney, RULES };

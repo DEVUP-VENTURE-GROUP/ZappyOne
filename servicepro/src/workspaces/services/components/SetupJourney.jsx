@@ -1,45 +1,74 @@
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useT } from '@shared/i18n/I18nProvider';
 import { motion } from 'framer-motion';
-import { ArrowRight, CircleCheck, CircleDashed, Clock3 } from 'lucide-react';
+import { ArrowRight, Check, Clock3, Wallet } from 'lucide-react';
 import { useProviderSetupJourneyQuery } from '@shared/services/api';
 
-// Where the shop is on the way to taking work: done, waiting on ZappyOne, and the one thing to do next. Gone once every step is done.
-export default function SetupJourney() {
+// The one road from sign-up to the first job, in order: every step numbered, the next one open with exactly what is left, waits on ZappyOne shown as waits.
+export default function SetupJourney({ full = false }) {
   const nav = useNavigate();
   const t = useT();
   const { data } = useProviderSetupJourneyQuery();
-  if (!data || data.complete) return null;
+  if (!data || (data.complete && !full)) return null;
   const pct = Math.round((data.done / data.total) * 100);
+  const open = data.next?.key;
   return (
-    <motion.section initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className="mb-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-[11px] font-black uppercase tracking-[0.12em] text-zappy-600">Your setup · {data.done} of {data.total}</p>
-          <h2 className="mt-1 text-[17px] font-extrabold text-[#0F172A]">{data.next ? `Next: ${data.next.label.toLowerCase()}` : 'ZappyOne is checking your details'}</h2>
-        </div>
-        {data.next && (
-          <button type="button" onClick={() => nav(data.next.path)} className="btn-primary flex items-center gap-1.5 px-4 py-2.5 text-[13px]">
-            {t('sp.continue', 'Continue')} <ArrowRight size={15} />
-          </button>
-        )}
-      </div>
+    <motion.section initial={{ opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} className={full ? 'card' : 'mb-4 rounded-2xl border border-slate-200 bg-white p-4 sm:p-5'}>
+      <p className="text-[12px] font-bold text-zappy-700">{t('sp.step_n_of_total', 'Step {n} of {total}').replace('{n}', Math.min(data.done + 1, data.total)).replace('{total}', data.total)}</p>
+      <h2 className={`mt-0.5 font-extrabold text-ink-900 ${full ? 'text-[22px]' : 'text-[18px]'}`}>
+        {data.next ? t('sp.get_ready_for_jobs', 'Get ready for jobs') : t('sp.zappyone_is_checking_your_details', 'ZappyOne is checking your details')}
+      </h2>
+      <p className="mt-0.5 text-[13.5px] text-ink-500">
+        {data.next ? t('sp.do_these_in_order_it_takes_about_10_minutes', 'Do these in order. It takes about 10 minutes.') : t('sp.we_will_tell_you_when_you_are_approved_usually_within_a_day', 'We will tell you when you are approved, usually within a day.')}
+      </p>
       <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100">
         <motion.div className="h-full bg-zappy-600" initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 0.6 }} />
       </div>
-      <ol className="mt-3 grid gap-1.5 sm:grid-cols-5">
-        {data.steps.map((s) => {
-          const Icon = s.done ? CircleCheck : s.waiting ? Clock3 : CircleDashed;
+
+      <ol className="mt-4 space-y-2">
+        {data.steps.map((s, i) => {
+          const isOpen = s.key === open;
+          const left = (s.items || []).filter((x) => !x.done);
           return (
-            <li key={s.key}>
-              <button type="button" onClick={() => nav(s.path)} className="flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[12.5px] font-semibold hover:bg-slate-50">
-                <Icon size={16} className={`shrink-0 ${s.done ? 'text-emerald-600' : s.waiting ? 'text-amber-600' : 'text-slate-300'}`} />
-                <span className={`min-w-0 ${s.done ? 'text-slate-500' : 'text-slate-800'}`}>{s.label}{s.waiting ? ' · in review' : ''}</span>
+            <li key={s.key} className={`rounded-xl border ${isOpen ? 'border-zappy-200 bg-zappy-50/50' : 'border-transparent'}`}>
+              <button type="button" onClick={() => nav(s.path)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left">
+                <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[13px] font-bold ${s.done ? 'bg-emerald-600 text-white' : s.waiting ? 'bg-amber-100 text-amber-700' : isOpen ? 'bg-zappy-600 text-white' : 'bg-slate-100 text-slate-500'}`}>
+                  {s.done ? <Check size={15} strokeWidth={3} /> : s.waiting ? <Clock3 size={14} /> : i + 1}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className={`block text-[14.5px] font-semibold ${s.done ? 'text-ink-500' : 'text-ink-900'}`}>{t(`sp.journey_${s.key}`, s.label)}</span>
+                  <span className="block text-[12.5px] text-ink-500">
+                    {s.done ? t('sp.done', 'Done') : s.waiting ? t('sp.zappyone_is_checking_this', 'ZappyOne is checking this') : s.hint ? t(`sp.journey_${s.key}_hint`, s.hint) : ''}
+                  </span>
+                </span>
+                {isOpen && <span className="btn-primary flex shrink-0 items-center gap-1 px-3 py-1.5 text-[12.5px]">{t('sp.start', 'Start')} <ArrowRight size={14} /></span>}
               </button>
+              {isOpen && left.length > 0 && (
+                <ul className="space-y-1 px-3 pb-3 pl-[52px]">
+                  {left.map((x) => (
+                    <li key={x.key}>
+                      <Link to={`${x.path}?focus=${x.key}`} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-[13px] font-medium text-ink-800 ring-1 ring-slate-200 hover:ring-zappy-300">
+                        {x.label} <ArrowRight size={14} className="text-slate-400" />
+                      </Link>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </li>
           );
         })}
       </ol>
+
+      {data.pay && !data.pay.done && (
+        <button type="button" onClick={() => nav(data.pay.path)} className="mt-3 flex w-full items-center gap-3 rounded-xl border border-dashed border-slate-300 px-3 py-2.5 text-left hover:border-zappy-300">
+          <Wallet size={18} className="shrink-0 text-slate-500" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[13.5px] font-semibold text-ink-800">{t('sp.add_your_upi_id', data.pay.label)} <span className="font-normal text-ink-400">· {t('sp.optional', 'optional')}</span></span>
+            <span className="block text-[12px] text-ink-500">{t('sp.journey_upi_hint', data.pay.hint)}</span>
+          </span>
+          <ArrowRight size={15} className="text-slate-400" />
+        </button>
+      )}
     </motion.section>
   );
 }

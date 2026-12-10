@@ -202,7 +202,8 @@ async function setupLeft(kind, id) {
     const j = await setupJourney(id);
     if (j.complete || !j.next) return null;
     const profile = await profileStatus('shop', id);
-    const steps = j.steps.filter((st) => st.key !== 'profile' && !st.done && !st.waiting);
+    // The ID document is a profile item and its own step: listed once.
+    const steps = j.steps.filter((st) => st.key !== 'profile' && !(st.key === 'id' && profile.missing.some((m) => m.key === 'kyc')) && !st.done && !st.waiting);
     const left = [...profile.missing.map((m) => m.label), ...steps.map((st) => st.label)];
     const first = profile.missing[0];
     return { step: first ? first.label : j.next.label, path: first ? withFocus(first) : j.next.path, done: j.done, total: j.total, left };
