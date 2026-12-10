@@ -28,41 +28,44 @@ export default function SetupJourney({ full = false }) {
       </div>
 
       <ol className="mt-4 space-y-2">
-        {data.steps.map((s, i) => {
-          const isOpen = s.key === open;
-          const left = (s.items || []).filter((x) => !x.done);
-          return (
-            <li key={s.key} className={`rounded-xl border ${isOpen ? 'border-zappy-200 bg-zappy-50/50' : 'border-transparent'}`}>
-              <button type="button" onClick={() => nav(s.path)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left">
-                <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[13px] font-bold ${s.done ? 'bg-emerald-600 text-white' : s.waiting ? 'bg-amber-100 text-amber-700' : isOpen ? 'bg-zappy-600 text-white' : 'bg-slate-100 text-slate-500'}`}>
-                  {s.done ? <Check size={15} strokeWidth={3} /> : s.waiting ? <Clock3 size={14} /> : i + 1}
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className={`block text-[14.5px] font-semibold ${s.done ? 'text-ink-500' : 'text-ink-900'}`}>{t(`sp.journey_${s.key}`, s.label)}</span>
-                  <span className="block text-[12.5px] text-ink-500">
-                    {s.done ? t('sp.done', 'Done') : s.waiting ? t('sp.zappyone_is_checking_this', 'ZappyOne is checking this') : s.hint ? t(`sp.journey_${s.key}_hint`, s.hint) : ''}
-                  </span>
-                </span>
-                {isOpen && <span className="btn-primary flex shrink-0 items-center gap-1 px-3 py-1.5 text-[12.5px]">{t('sp.start', 'Start')} <ArrowRight size={14} /></span>}
-              </button>
-              {isOpen && left.length > 0 && (
-                <ul className="space-y-1 px-3 pb-3 pl-[52px]">
-                  {left.map((x) => (
-                    <li key={x.key}>
-                      <Link to={`${x.path}?focus=${x.key}`} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-[13px] font-medium text-ink-800 ring-1 ring-slate-200 hover:ring-zappy-300">
-                        {x.label} <ArrowRight size={14} className="text-slate-400" />
-                      </Link>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </li>
-          );
-        })}
+        {data.steps.map((s, i) => <StepRow key={s.key} step={s} n={i + 1} open={s.key === open} onOpen={() => nav(s.path)} t={t} />)}
       </ol>
 
       {data.pay && !data.pay.done && <PayNudge pay={data.pay} onOpen={() => nav(data.pay.path)} t={t} className="mt-3" />}
     </motion.section>
+  );
+}
+
+const DOT = { done: 'bg-emerald-600 text-white', waiting: 'bg-amber-100 text-amber-700', open: 'bg-zappy-600 text-white', todo: 'bg-slate-100 text-slate-500' };
+
+function StepRow({ step: s, n, open, onOpen, t }) {
+  const state = s.done ? 'done' : s.waiting ? 'waiting' : open ? 'open' : 'todo';
+  const left = open ? (s.items || []).filter((x) => !x.done) : [];
+  const sub = { done: t('sp.done', 'Done'), waiting: t('sp.zappyone_is_checking_this', 'ZappyOne is checking this') }[state] ?? (s.hint ? t(`sp.journey_${s.key}_hint`, s.hint) : '');
+  return (
+    <li className={`rounded-xl border ${open ? 'border-zappy-200 bg-zappy-50/50' : 'border-transparent'}`}>
+      <button type="button" onClick={onOpen} className="flex w-full items-center gap-3 px-3 py-2.5 text-left">
+        <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[13px] font-bold ${DOT[state]}`}>
+          {{ done: <Check size={15} strokeWidth={3} />, waiting: <Clock3 size={14} /> }[state] ?? n}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className={`block text-[14.5px] font-semibold ${s.done ? 'text-ink-500' : 'text-ink-900'}`}>{t(`sp.journey_${s.key}`, s.label)}</span>
+          <span className="block text-[12.5px] text-ink-500">{sub}</span>
+        </span>
+        {open && <span className="btn-primary flex shrink-0 items-center gap-1 px-3 py-1.5 text-[12.5px]">{t('sp.start', 'Start')} <ArrowRight size={14} /></span>}
+      </button>
+      {left.length > 0 && (
+        <ul className="space-y-1 px-3 pb-3 pl-[52px]">
+          {left.map((x) => (
+            <li key={x.key}>
+              <Link to={`${x.path}?focus=${x.key}`} className="flex items-center justify-between gap-2 rounded-lg bg-white px-3 py-2 text-[13px] font-medium text-ink-800 ring-1 ring-slate-200 hover:ring-zappy-300">
+                {x.label} <ArrowRight size={14} className="text-slate-400" />
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
   );
 }
 

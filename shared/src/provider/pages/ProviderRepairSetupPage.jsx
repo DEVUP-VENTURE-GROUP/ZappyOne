@@ -180,7 +180,7 @@ function StepShell({ title, hint, children, onBack, onNext, nextLabel = 'Continu
  */
 function BrandsStep({ vertical, selected, fresh = false, onChange, onNext }) {
   const { data, isLoading } = useRepairBrandsQuery(vertical);
-  const brands = data?.brands || [];
+  const brands = useMemo(() => data?.brands || [], [data]);
   // Most repair shops fix every brand: a first setup starts with all ticked, so one tap continues.
   const seeded = useRef(false);
   useEffect(() => {
