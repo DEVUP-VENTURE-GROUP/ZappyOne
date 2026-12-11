@@ -2531,5 +2531,22 @@
  "sp.for_30_days": "30 दिन के लिए",
  "sp.customers_pay_a_instead_of_b": "ग्राहक {b} की जगह {a} देते हैं",
  "sp.for_name": "{name} के लिए",
- "sp.ends_d": "{d} को खत्म"
+ "sp.ends_d": "{d} को खत्म",
+ "sp.step_n_of_total": "चरण {n} / {total}",
+ "sp.get_ready_for_jobs": "काम के लिए तैयार हो जाएँ",
+ "sp.zappyone_is_checking_your_details": "ZappyOne आपकी जानकारी जाँच रहा है",
+ "sp.do_these_in_order_it_takes_about_10_minutes": "इन्हें क्रम से पूरा करें। इसमें लगभग 10 मिनट लगते हैं।",
+ "sp.we_will_tell_you_when_you_are_approved_usually_within_a_day": "मंज़ूरी मिलते ही हम आपको बता देंगे, आमतौर पर एक दिन के अंदर।",
+ "sp.zappyone_is_checking_this": "ZappyOne इसे जाँच रहा है",
+ "sp.start": "शुरू करें",
+ "sp.add_your_upi_id": "अपना UPI ID जोड़ें",
+ "sp.journey_upi_hint": "ग्राहक यहाँ आपको भुगतान करते हैं; इसके बिना केवल नकद ही चलेगा",
+ "sp.journey_profile": "आपकी जानकारी",
+ "sp.journey_id": "अपनी पहचान सत्यापित करें",
+ "sp.journey_services": "अपना काम चुनें",
+ "sp.journey_prices": "अपनी कीमतें तय करें",
+ "sp.journey_area": "आप कहाँ काम करते हैं",
+ "sp.journey_profile_hint": "दुकान का नाम, पता, फ़ोटो और समय",
+ "sp.journey_prices_hint": "सुझाई गई कीमतें आपके लिए भर दी गई हैं",
+ "sp.journey_area_hint": "नक्शे पर आपका इलाका"
 }

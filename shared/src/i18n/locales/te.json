@@ -2539,5 +2539,22 @@
  "sp.for_30_days": "30 రోజులకు",
  "sp.customers_pay_a_instead_of_b": "కస్టమర్లు {b} బదులు {a} చెల్లిస్తారు",
  "sp.for_name": "{name} కోసం",
- "sp.ends_d": "{d} న ముగుస్తుంది"
+ "sp.ends_d": "{d} న ముగుస్తుంది",
+ "sp.step_n_of_total": "దశ {n} / {total}",
+ "sp.get_ready_for_jobs": "పనులకు సిద్ధం అవ్వండి",
+ "sp.zappyone_is_checking_your_details": "ZappyOne మీ వివరాలను పరిశీలిస్తోంది",
+ "sp.do_these_in_order_it_takes_about_10_minutes": "వీటిని వరుసగా పూర్తి చేయండి. దీనికి సుమారు 10 నిమిషాలు పడుతుంది.",
+ "sp.we_will_tell_you_when_you_are_approved_usually_within_a_day": "మీకు ఆమోదం లభించగానే మేము చెబుతాము, సాధారణంగా ఒక రోజులోపు.",
+ "sp.zappyone_is_checking_this": "ZappyOne దీనిని పరిశీలిస్తోంది",
+ "sp.start": "ప్రారంభించండి",
+ "sp.add_your_upi_id": "మీ UPI ID జోడించండి",
+ "sp.journey_upi_hint": "కస్టమర్లు ఇక్కడ మీకు చెల్లిస్తారు; ఇది లేకపోతే నగదు మాత్రమే",
+ "sp.journey_profile": "మీ వివరాలు",
+ "sp.journey_id": "మీ గుర్తింపును ధృవీకరించండి",
+ "sp.journey_services": "మీ పనిని ఎంచుకోండి",
+ "sp.journey_prices": "మీ ధరలను సెట్ చేయండి",
+ "sp.journey_area": "మీరు ఎక్కడ పని చేస్తారు",
+ "sp.journey_profile_hint": "షాపు పేరు, చిరునామా, ఫోటో మరియు సమయాలు",
+ "sp.journey_prices_hint": "సూచించిన ధరలు మీ కోసం నింపబడ్డాయి",
+ "sp.journey_area_hint": "మ్యాప్ మీద మీ ప్రాంతం"
 }

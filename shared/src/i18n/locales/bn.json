@@ -2902,5 +2902,22 @@
  "sp.for_30_days": "30 দিনের জন্য",
  "sp.customers_pay_a_instead_of_b": "গ্রাহক {b}-এর বদলে {a} দেন",
  "sp.for_name": "{name}-এর জন্য",
- "sp.ends_d": "{d}-এ শেষ"
+ "sp.ends_d": "{d}-এ শেষ",
+ "sp.step_n_of_total": "ধাপ {n} / {total}",
+ "sp.get_ready_for_jobs": "কাজের জন্য তৈরি হন",
+ "sp.zappyone_is_checking_your_details": "ZappyOne আপনার তথ্য যাচাই করছে",
+ "sp.do_these_in_order_it_takes_about_10_minutes": "এগুলো ক্রমানুসারে করুন। এতে প্রায় 10 মিনিট লাগে।",
+ "sp.we_will_tell_you_when_you_are_approved_usually_within_a_day": "অনুমোদন পেলেই আমরা আপনাকে জানাব, সাধারণত এক দিনের মধ্যে।",
+ "sp.zappyone_is_checking_this": "ZappyOne এটি যাচাই করছে",
+ "sp.start": "শুরু করুন",
+ "sp.add_your_upi_id": "আপনার UPI ID যোগ করুন",
+ "sp.journey_upi_hint": "গ্রাহকরা এখানে আপনাকে টাকা দেন; এটি না থাকলে শুধু নগদ",
+ "sp.journey_profile": "আপনার তথ্য",
+ "sp.journey_id": "আপনার পরিচয় যাচাই করুন",
+ "sp.journey_services": "আপনার কাজ বেছে নিন",
+ "sp.journey_prices": "আপনার দাম ঠিক করুন",
+ "sp.journey_area": "আপনি কোথায় কাজ করেন",
+ "sp.journey_profile_hint": "দোকানের নাম, ঠিকানা, ছবি ও সময়",
+ "sp.journey_prices_hint": "প্রস্তাবিত দাম আপনার জন্য ভরে দেওয়া হয়েছে",
+ "sp.journey_area_hint": "মানচিত্রে আপনার এলাকা"
 }

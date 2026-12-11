@@ -2902,5 +2902,22 @@
  "sp.for_30_days": "30 நாட்களுக்கு",
  "sp.customers_pay_a_instead_of_b": "வாடிக்கையாளர்கள் {b} க்குப் பதிலாக {a} செலுத்துவார்கள்",
  "sp.for_name": "{name} க்கு",
- "sp.ends_d": "{d} அன்று முடிகிறது"
+ "sp.ends_d": "{d} அன்று முடிகிறது",
+ "sp.step_n_of_total": "படி {n} / {total}",
+ "sp.get_ready_for_jobs": "வேலைகளுக்குத் தயாராகுங்கள்",
+ "sp.zappyone_is_checking_your_details": "ZappyOne உங்கள் விவரங்களைச் சரிபார்க்கிறது",
+ "sp.do_these_in_order_it_takes_about_10_minutes": "இவற்றை வரிசையாகச் செய்யுங்கள். இதற்கு சுமார் 10 நிமிடங்கள் ஆகும்.",
+ "sp.we_will_tell_you_when_you_are_approved_usually_within_a_day": "உங்களுக்கு ஒப்புதல் கிடைத்ததும் நாங்கள் தெரிவிப்போம், பொதுவாக ஒரு நாளுக்குள்.",
+ "sp.zappyone_is_checking_this": "ZappyOne இதைச் சரிபார்க்கிறது",
+ "sp.start": "தொடங்குங்கள்",
+ "sp.add_your_upi_id": "உங்கள் UPI ID-ஐச் சேர்க்கவும்",
+ "sp.journey_upi_hint": "வாடிக்கையாளர்கள் இங்கே உங்களுக்குப் பணம் செலுத்துவார்கள்; இது இல்லாவிட்டால் ரொக்கம் மட்டுமே",
+ "sp.journey_profile": "உங்கள் விவரங்கள்",
+ "sp.journey_id": "உங்கள் அடையாளத்தைச் சரிபார்க்கவும்",
+ "sp.journey_services": "உங்கள் வேலையைத் தேர்ந்தெடுக்கவும்",
+ "sp.journey_prices": "உங்கள் விலைகளை அமைக்கவும்",
+ "sp.journey_area": "நீங்கள் எங்கே வேலை செய்கிறீர்கள்",
+ "sp.journey_profile_hint": "கடையின் பெயர், முகவரி, புகைப்படம் மற்றும் நேரங்கள்",
+ "sp.journey_prices_hint": "பரிந்துரைக்கப்பட்ட விலைகள் உங்களுக்காக நிரப்பப்பட்டுள்ளன",
+ "sp.journey_area_hint": "வரைபடத்தில் உங்கள் பகுதி"
 }
