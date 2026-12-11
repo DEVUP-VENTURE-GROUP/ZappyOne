@@ -13,8 +13,8 @@ const HEAVY = {
   electronics: ['camera_repair', 'office_networking'],
 };
 const HEAVY_CODES = Object.values(HEAVY).flat();
-// Built and bookable, with jobs and a booking screen; only the cleaning-only plan of 2026-10-17 had them switched off.
-const DOORSTEP = ['electrical', 'plumbing', 'appliance', 'two_wheeler', 'four_wheeler', 'returns_exchange', 'fa_medicine_pickup', 'fa_parcel_drop', 'fa_queue_errand'];
+// Built and bookable, with jobs and a booking screen; only the cleaning-only plan of 2026-10-17 had them switched off. Family-assist errands stay off: ZappyOne's own staff do them in a later version.
+const DOORSTEP = ['electrical', 'plumbing', 'appliance', 'two_wheeler', 'four_wheeler'];
 const DOORSTEP_DOMAINS = ['electronics', 'pet_services'];
 
 const audit = (kind, docs, isActive) => AuditLog.insertMany(docs.map((d) => ({
