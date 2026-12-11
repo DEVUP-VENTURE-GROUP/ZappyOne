@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
+import { zappyLocales } from './vite.locales.js';
 
 const SHARED_SRC = fileURLToPath(new URL('./src', import.meta.url));
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -59,7 +60,7 @@ const SHARED_DEPS = [
  */
 export function defineZappyApp({ command, port, plugins, surface = '', chunks = {}, optimizeDeps } = {}) {
   return {
-    plugins: [...(plugins || []), globalWebAssets()],
+    plugins: [...(plugins || []), globalWebAssets(), zappyLocales({ surface })],
     resolve: {
       alias: { '@shared': SHARED_SRC, '@assets': ASSETS },
       dedupe: SHARED_DEPS,
