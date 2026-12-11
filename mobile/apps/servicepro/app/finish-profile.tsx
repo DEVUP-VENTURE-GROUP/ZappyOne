@@ -8,11 +8,14 @@ import { Appear, Button, Text } from '@zappy/ui/components';
 import { colors, ink, slate, success, zappy } from '@zappy/ui/theme/colors';
 import { radius } from '@zappy/ui/theme/radius';
 import { spacing } from '@zappy/ui/theme/spacing';
+import { useAppSelector } from '@zappy/core/store/hooks';
 import { MOBILE_PATH } from '../src/components/ProfileGate';
+import { SetupJourney } from '../src/components/SetupJourney';
 
 export default function FinishProfile() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
+  const role = useAppSelector((s) => s.auth.role);
   const { data, refetch, isFetching } = useProviderProfileStatusQuery(undefined, { refetchOnMountOrArgChange: true });
   type Step = { key: string; label: string; path: string; done: boolean };
   const missing: Omit<Step, 'done'>[] = data?.missing || [];
@@ -20,6 +23,16 @@ export default function FinishProfile() {
   const steps: Step[] = data?.items || missing.map((m) => ({ ...m, done: false }));
   const next = steps.find((m) => !m.done);
   const done = (data?.total || 0) - missing.length;
+  // A shop sees its whole road to the first job, not a list of form fields.
+  if (role === 'shop') {
+    return (
+      <ScrollView contentContainerStyle={[styles.body, { paddingTop: insets.top + spacing.lg, paddingBottom: insets.bottom + spacing.xl }]}>
+        <SetupJourney full />
+        <Button label={data?.complete ? 'Open my home screen' : 'I have filled these in'} variant={data?.complete ? 'primary' : 'outline'} loading={isFetching}
+          onPress={() => (data?.complete ? router.replace('/' as never) : refetch())} fullWidth />
+      </ScrollView>
+    );
+  }
   return (
     <ScrollView contentContainerStyle={[styles.body, { paddingTop: insets.top + spacing.lg, paddingBottom: insets.bottom + spacing.xl }]}>
       <Text variant="caption" weight="bold" color={zappy[600]}>{done} OF {data?.total || 0} DONE</Text>

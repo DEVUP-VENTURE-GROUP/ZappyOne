@@ -22,10 +22,10 @@ const MENU_STEPS: StepDef[] = [
   { key: 'area', label: 'Where', Icon: MapPin },
 ];
 
-/** A shop states its opening hours; an independent technician has none to state. */
-export function stepsFor(isShop: boolean, menu = false): StepDef[] {
-  if (menu) return isShop ? [...MENU_STEPS, { key: 'hours', label: 'Timings', Icon: Clock }] : MENU_STEPS;
-  if (!isShop) return BASE_STEPS;
+// The Timings step shows only for a shop that has not given its hours yet.
+export function stepsFor(askHours: boolean, menu = false): StepDef[] {
+  if (menu) return askHours ? [...MENU_STEPS, { key: 'hours', label: 'Timings', Icon: Clock }] : MENU_STEPS;
+  if (!askHours) return BASE_STEPS;
   const at = BASE_STEPS.findIndex((s) => s.key === 'pricing');
   return [...BASE_STEPS.slice(0, at), { key: 'hours', label: 'Timings', Icon: Clock }, ...BASE_STEPS.slice(at)];
 }
