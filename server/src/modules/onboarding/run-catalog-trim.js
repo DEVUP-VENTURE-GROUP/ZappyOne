@@ -16,6 +16,9 @@ const HEAVY_CODES = Object.values(HEAVY).flat();
 // Built and bookable, with jobs and a booking screen; only the cleaning-only plan of 2026-10-17 had them switched off. Family-assist errands stay off: ZappyOne's own staff do them in a later version.
 const DOORSTEP = ['electrical', 'plumbing', 'appliance', 'two_wheeler', 'four_wheeler'];
 const DOORSTEP_DOMAINS = ['electronics', 'pet_services'];
+// Off this version even with partners approved (founder's call 2026-12-12): own-staff errands and care, for the version with ZappyOne's own staff.
+const OFF = { family_assist: ['fa_grocery_run', 'fa_doctor_escort', 'fa_elder_checkin', 'fa_party_helper', 'fa_puja_help', 'shopping_pickup', 'household_help'] };
+const OFF_CODES = Object.values(OFF).flat();
 
 const audit = (kind, docs, isActive) => AuditLog.insertMany(docs.map((d) => ({
   actor: { kind: 'system' }, action: `onboarding.${kind}.update`, target: { kind: kind === 'line' ? 'ServiceLine' : 'ServiceDomain', id: d._id },
@@ -52,17 +55,17 @@ async function trimCatalog({ apply = false, undo = false } = {}) {
     return {
       rows,
       hidden: [...await setLines(DOORSTEP, false, apply), ...await setDomains(DOORSTEP_DOMAINS, false, apply)],
-      shown: [...await setLines(HEAVY_CODES, true, apply), ...await setDomains(Object.keys(HEAVY), true, apply)],
+      shown: [...await setLines([...HEAVY_CODES, ...OFF_CODES], true, apply), ...await setDomains([...Object.keys(HEAVY), ...Object.keys(OFF)], true, apply)],
       kept: [],
       domainsHidden: [],
     };
   }
   // A service live partners already work in stays until admin moves them; hiding it would cut their bookings off.
   const kept = rows.filter((r) => r.visible && r.approvedPartners > 0).map((r) => r.code);
-  const hidden = await setLines(rows.filter((r) => r.visible && !r.approvedPartners).map((r) => r.code), false, apply);
+  const hidden = await setLines([...rows.filter((r) => r.visible && !r.approvedPartners).map((r) => r.code), ...OFF_CODES], false, apply);
   const shown = [...await setLines(DOORSTEP, true, apply), ...await setDomains(DOORSTEP_DOMAINS, true, apply)];
   const emptied = [];
-  for (const domain of Object.keys(HEAVY)) {
+  for (const domain of [...Object.keys(HEAVY), ...Object.keys(OFF)]) {
     const stillShown = await ServiceLine.countDocuments({ domainCode: domain, isActive: { $ne: false }, isArchived: { $ne: true }, ...(apply ? {} : { code: { $nin: hidden } }) });
     if (!stillShown && await ServiceLine.exists({ domainCode: domain })) emptied.push(domain);
   }
@@ -97,4 +100,4 @@ if (require.main === module) {
     .catch((e) => { console.error('[catalog-trim] failed:', e.message); process.exit(1); });
 }
 
-module.exports = { trimCatalog, HEAVY, HEAVY_CODES, DOORSTEP, DOORSTEP_DOMAINS };
+module.exports = { trimCatalog, HEAVY, HEAVY_CODES, DOORSTEP, DOORSTEP_DOMAINS, OFF, OFF_CODES };
