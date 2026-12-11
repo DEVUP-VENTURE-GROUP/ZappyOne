@@ -42,7 +42,7 @@ export function ShopOrdersPage() {
 
   return (
     <View style={styles.page}>
-      <ScreenHeader title="Orders" safeArea onBack={() => router.back()} />
+      <ScreenHeader title="Orders" safeArea onBack={router.canGoBack() ? () => router.back() : undefined} />
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
         {BOARD_COLUMNS.map((c) => <Chip key={c.key} label={`${c.label} ${inColumn(c.key).length}`} selected={column === c.key} onPress={() => setColumn(c.key)} />)}
       </ScrollView>

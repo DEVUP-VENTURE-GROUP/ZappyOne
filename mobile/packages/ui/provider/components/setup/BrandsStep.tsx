@@ -2,6 +2,7 @@
  * Which makes they handle. First because a provider answers it instantly, and
  * because it is the same first question the customer is asked.
  */
+import { useEffect, useRef } from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
 import { useRepairBrandsQuery } from '@zappy/core/api';
 import { ErrorState, LoadingState, Text } from '../../../components';
@@ -14,8 +15,16 @@ import { StepShell } from './StepShell';
 
 interface Brand { code: string; name: string; logoUrl?: string }
 
-export function BrandsStep({ vertical, selected, onChange, onNext }: { vertical: string; selected: string[]; onChange: (codes: string[]) => void; onNext: () => void }) {
+export function BrandsStep({ vertical, selected, fresh = false, onChange, onNext }: { vertical: string; selected: string[]; fresh?: boolean; onChange: (codes: string[]) => void; onNext: () => void }) {
   const { data, isLoading, isError, error, refetch } = useRepairBrandsQuery(vertical);
+  // Most repair shops fix every brand: a first setup starts with all ticked, so one tap continues.
+  const seeded = useRef(false);
+  useEffect(() => {
+    const list: Brand[] = data?.brands || [];
+    if (seeded.current || !fresh || !list.length || selected.length) return;
+    seeded.current = true;
+    onChange(list.map((b) => b.code));
+  }, [fresh, data, selected.length, onChange]);
   // The server's own reason, so a failure says what is wrong rather than always blaming the internet.
   if (isError && !data) return <ErrorState title="This did not load" message={errText(error, 'Check your internet and try again.')} onRetry={refetch} />;
   if (isLoading) return <LoadingState />;

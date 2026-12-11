@@ -7,6 +7,7 @@ import { selectAuth } from '@shared/modules/auth/authSlice';
 import { useProviderProfileStatusQuery } from '@shared/services/api';
 import PageSkeleton from '@shared/components/common/Skeleton';
 import LoadFailed from '@shared/components/common/LoadFailed';
+import SetupJourney from '../workspaces/services/components/SetupJourney';
 
 // Pages a partner can always open, so they can fill in what is missing and still manage their account.
 export const ALWAYS = ['/shop/profile', '/shop/kyc', '/shop/account', '/shop/bank', '/worker/bank', '/shop/notifications', '/worker/notifications', '/worker/profile', '/worker/kyc', '/partner/profile', '/verify-email', '/shop/support', '/worker/support', '/partner/support'];
@@ -29,6 +30,8 @@ export default function ProfileGate({ children }) {
   // Never opens the dashboard before the check says so: a slow or failed check waits or offers a retry.
   if (!data && isError) return <LoadFailed what="Your profile check" onRetry={refetch} />;
   if (!data) return <PageSkeleton kind="form" label="Checking your profile" />;
+  // A shop sees its whole road to the first job, not a list of form fields.
+  if (role === 'shop') return <div className="mx-auto max-w-lg px-4 py-8"><SetupJourney full /></div>;
   const done = data.total - data.missing.length;
   // Every step with its state (older servers sent only what was missing).
   const steps = data.items || data.missing.map((m) => ({ ...m, done: false }));

@@ -4,7 +4,7 @@ import MenuEditor from '../components/menu/MenuEditor';
 import InspectionFeeCard from '../components/InspectionFeeCard';
 import PetRateCard from '../components/PetRateCard';
 import { partsQuotedSeparately, PARTS_NOTE } from '../../utils/partsRule';
-import { useState, useMemo, useEffect } from 'react';
+import { useState, useMemo, useEffect, useRef } from 'react';
 import { useServiceProT } from '../../i18n/I18nProvider';
 import { labelKey } from '../../i18n/translations';
 import { useNavigate } from 'react-router-dom';
@@ -80,10 +80,10 @@ const MENU_STEPS = [
   { key: 'area', label: 'Where', Icon: MapPin },
 ];
 
-/** A shop states its opening hours; an independent technician has none to state. */
-function stepsFor(isShop, menu = false) {
-  if (menu) return isShop ? [...MENU_STEPS, { key: 'hours', label: 'Timings', Icon: Clock }] : MENU_STEPS;
-  if (!isShop) return BASE_STEPS;
+// The Timings step shows only for a shop that has not given its hours yet.
+function stepsFor(askHours, menu = false) {
+  if (menu) return askHours ? [...MENU_STEPS, { key: 'hours', label: 'Timings', Icon: Clock }] : MENU_STEPS;
+  if (!askHours) return BASE_STEPS;
   const at = BASE_STEPS.findIndex((s) => s.key === 'pricing');
   return [
     ...BASE_STEPS.slice(0, at),
@@ -182,10 +182,17 @@ function StepShell({ title, hint, children, onBack, onNext, nextLabel, busy, can
  * it is the same first question the customer is asked — the two sides of the
  * catalog meeting at the same point.
  */
-function BrandsStep({ vertical, selected, onChange, onNext }) {
+function BrandsStep({ vertical, selected, fresh = false, onChange, onNext }) {
   const t = useServiceProT();
   const { data, isLoading } = useRepairBrandsQuery(vertical);
-  const brands = data?.brands || [];
+  const brands = useMemo(() => data?.brands || [], [data]);
+  // Most repair shops fix every brand: a first setup starts with all ticked, so one tap continues.
+  const seeded = useRef(false);
+  useEffect(() => {
+    if (seeded.current || !fresh || !brands.length || selected.length) return;
+    seeded.current = true;
+    onChange(brands.map((b) => b.code));
+  }, [fresh, brands, selected.length, onChange]);
   const all = brands.length > 0 && selected.length === brands.length;
   // No brand list from ZappyOne for this service yet: nothing to pick, so the pro goes on to their own work and prices.
   const none = brands.length === 0;
@@ -1487,6 +1494,11 @@ export default function ProviderRepairSetupPage() {
   }, [work, brandCodes]);
 
   const isShop = onboarding?.providerKind === 'shop';
+  // Timings are part of a shop's details (setup step one); asked here only for a shop that never gave them, decided once so the steps do not shift mid-way.
+  const [askHours, setAskHours] = useState(null);
+  useEffect(() => {
+    if (onboarding && askHours === null) setAskHours(isShop && !onboarding.profile?.hours?.length);
+  }, [onboarding, askHours, isShop]);
   const { data: services } = useRepairVerticalsQuery();
   const lineName = (v) => services?.items?.find((i) => i.vertical === v)?.name || v;
   const LABEL = { mobile: 'Phone repair', laptop: 'Laptop repair', two_wheeler: '2-wheeler repair', four_wheeler: '4-wheeler repair', water_tank_care: 'Water & tank care', bike_wash: 'Bike wash', car_wash: 'Car wash', home_cleaning: 'Home cleaning', electrician: 'Electrician', plumbing: 'Plumbing', ac_service: 'AC service' };
@@ -1562,7 +1574,7 @@ export default function ProviderRepairSetupPage() {
 
           {!other && (
             <div className="mt-2.5">
-              <StepRail steps={stepsFor(isShop, !!work?.menu)} current={step} done={done} onJump={go} />
+              <StepRail steps={stepsFor(!!askHours, !!work?.menu)} current={step} done={done} onJump={go} />
             </div>
           )}
         </div>
@@ -1584,6 +1596,7 @@ export default function ProviderRepairSetupPage() {
               <BrandsStep
                 vertical={active}
                 selected={brandCodes}
+                fresh={!work?.brands?.length}
                 onChange={setBrandCodes}
                 onNext={() => go('work')}
               />
@@ -1602,7 +1615,7 @@ export default function ProviderRepairSetupPage() {
                 vertical={active}
                 profile={onboarding?.profile}
                 onBack={() => go(work?.menu ? 'menu' : 'work')}
-                onNext={() => (isShop ? go('hours') : work?.menu ? finish() : go('pricing'))}
+                onNext={() => (askHours ? go('hours') : work?.menu ? finish() : go('pricing'))}
                 onCity={setCityCode}
               />
             )}
@@ -1617,7 +1630,7 @@ export default function ProviderRepairSetupPage() {
               <PricingStep
                 vertical={active}
                 isShop={isShop}
-                onBack={() => go(isShop ? 'hours' : 'area')}
+                onBack={() => go(askHours ? 'hours' : 'area')}
                 onNext={finish}
               />
             )}

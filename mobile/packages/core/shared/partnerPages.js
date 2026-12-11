@@ -28,26 +28,26 @@ export function staffMenu(items, staff) {
 // ZappyOne staff help and emergency line, called straight from the Rakshak menu.
 export const STAFF_HELP_PHONE = '9392756435';
 
-// A business owner's pages, one list for the ServicePro website and app. `primary` ones are the bottom bar (with More, six in all); the rest are the menu. `icon` is a lucide name each platform draws.
+// A business owner's pages, one list for the ServicePro website and app, in menu order: daily work, money, the shop, help. `primary` ones are the bottom bar (with More); `icon` is a lucide name each platform draws.
 export const OWNER_PAGES = [
   { key: 'home', label: 'Home', icon: 'LayoutDashboard', to: '/shop', primary: true },
-  { key: 'work', label: 'Work & prices', icon: 'Wrench', to: '/provider/services', primary: true },
-  { key: 'pricereq', label: 'Customers asking your price', icon: 'MessageSquareQuote', to: '/shop/price-requests' },
-  { key: 'orders', label: 'Orders', icon: 'KanbanSquare', to: '/shop/orders' },
-  { key: 'plans', label: 'Plans', icon: 'Repeat', to: '/shop/plans' },
-  { key: 'team', label: 'Team', icon: 'Users', to: '/shop/workers', primary: true },
-  { key: 'insights', label: 'How you are doing', icon: 'BarChart3', to: '/shop/insights' },
+  { key: 'orders', label: 'Orders', icon: 'KanbanSquare', to: '/shop/orders', primary: true },
+  { key: 'work', label: 'My prices', icon: 'Wrench', to: '/provider/services', primary: true },
   { key: 'earnings', label: 'Earnings', icon: 'IndianRupee', to: '/shop/earnings', primary: true },
+  { key: 'pricereq', label: 'Price requests', icon: 'MessageSquareQuote', to: '/shop/price-requests' },
+  { key: 'plans', label: 'Monthly plans', icon: 'Repeat', to: '/shop/plans' },
+  { key: 'team', label: 'Team', icon: 'Users', to: '/shop/workers' },
   { key: 'withdraw', label: 'Take out money', icon: 'Wallet', to: '/shop/withdraw' },
   { key: 'bank', label: 'Bank & UPI', icon: 'Landmark', to: '/shop/bank' },
-  { key: 'notifications', label: 'Notifications', icon: 'Bell', to: '/shop/notifications' },
-  { key: 'account', label: 'Profile', icon: 'UserRound', to: '/shop/account' },
-  { key: 'shop', label: 'Shop & hours', icon: 'Store', to: '/shop/profile', primary: true },
+  { key: 'insights', label: 'How you are doing', icon: 'BarChart3', to: '/shop/insights' },
   { key: 'reviews', label: 'Reviews', icon: 'Star', to: '/shop/reviews' },
-  { key: 'kyc', label: 'ID check', icon: 'ShieldCheck', to: '/shop/kyc' },
-  { key: 'appeals', label: 'Ask us to recheck', icon: 'Scale', to: '/shop/appeals' },
+  { key: 'shop', label: 'Shop & hours', icon: 'Store', to: '/shop/profile' },
   { key: 'services', label: 'Add a service', icon: 'PlusCircle', to: '/provider/onboarding' },
+  { key: 'kyc', label: 'ID check', icon: 'ShieldCheck', to: '/shop/kyc' },
+  { key: 'account', label: 'Profile', icon: 'UserRound', to: '/shop/account' },
+  { key: 'notifications', label: 'Notifications', icon: 'Bell', to: '/shop/notifications' },
   { key: 'support', label: 'Talk to ZappyOne', icon: 'Headphones', to: '/shop/support' },
+  { key: 'appeals', label: 'Ask us to recheck', icon: 'Scale', to: '/shop/appeals' },
 ];
 
 // Price requests, plans and insights show only for trades that use them (server onboarding/workspace); `labels` renames a page for a trade.

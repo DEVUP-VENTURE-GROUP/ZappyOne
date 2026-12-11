@@ -52,7 +52,8 @@ export default function ServiceProLogin() {
   function enter(r) {
     dispatch(setAuth({ accessToken: r.accessToken, refreshToken: r.refreshToken, role: r.role, profile: profileOf(r.role, r.account) }));
     toast.success(r.isNew ? t('sp.lg.welcomeNew', 'Welcome to ZappyOne. Add your first service next.') : t('sp.lg.welcomeBack', 'Welcome back'));
-    nav(r.isNew && r.role === 'shop' ? '/provider/onboarding' : r.isNew && r.role === 'event_partner' ? '/partner/profile' : HOME[r.role], { replace: true });
+    // A new shop lands on its home, which walks it through setup in order: details, ID, then services.
+    nav(r.isNew && r.role === 'event_partner' ? '/partner/profile' : HOME[r.role], { replace: true });
   }
   function next(r) {
     if (r.accessToken) return enter(r);
