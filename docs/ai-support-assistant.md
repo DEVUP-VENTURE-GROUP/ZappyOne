@@ -8,7 +8,8 @@ It is a support and information agent, not a decision-maker. It cannot issue ref
 
 ```
 Customer app / ServicePro app            (mobile/packages/ui/support/AssistantPage.tsx)
-        │  POST /api/ai-support/conversations/:id/messages
+Customer website / ServicePro website    (shared/src/components/support/AssistantPage.jsx)
+        │  POST /api/ai-support/conversations/:id/messages   (the same API: no second backend)
         ▼
 ai-support.routes      authenticate + role (user|worker|shop|event_partner), Joi
         ▼
@@ -62,8 +63,14 @@ All of these are new except `ai/chat.service.js`, `config/index.js`, `routes/ind
   - `mobile/apps/customer/app/support/assistant.tsx`
   - `mobile/apps/servicepro/app/{worker,shop,partner}/support/assistant.tsx`
 - `admin/src/features/support/Tickets.jsx`: a "Via AI assistant" badge on tickets the assistant raised, a read-only transcript (team replies labelled "ZappyOne team"), and take over / hand back.
-- `admin/src/features/support/AiUsage.jsx`: "AI assistant usage and budget" on the Support page: today's budget, daily and monthly tokens and estimated cost. Loaded only when opened.
-- `AssistantPage.tsx` shows team replies as "ZAPPYONE TEAM" (never as the AI), shows a banner while a team member has the chat, and refreshes every 15 s while they do.
+- `admin/src/features/support/AiUsage.jsx`: "AI assistant usage and budget" on the Support page, a collapsed shell. The panel itself (`aiUsage/AiUsagePanel.jsx`, formatting in `aiUsage/format.js`) is a separate chunk loaded only when opened. It shows today's budget (settled spend, held for requests in flight, and what is left, kept apart), daily and monthly tokens and estimated cost. The provider's own cost is labelled in its currency (USD for OpenRouter). Budget figures the server could not read show as "unavailable", never as 0.
+- `shared/src/support/assistantChat.js`: the chat rules shared by the apps and the websites (polling, message order and merging, who is answering, what each refusal does). Synced to `mobile/packages/core/shared/assistantChat.js` by `npm run sync:api`. Tests: `node --test shared/src/support/assistantChat.test.js`.
+- **Websites.** `shared/src/components/support/AssistantPage.jsx` (layout), with its state in `assistant/useAssistantChat.js`, rows in `assistant/MessageRow.jsx` and the other pieces in `assistant/AssistantParts.jsx`, all in one lazy chunk. Reached from an "Ask ZappyOne Assistant" card on the support page (`shared/src/components/support/SupportPage.jsx`). Lazy-loaded routes:
+  - customer website (`client/src/app/App.jsx`): `/support/assistant`, signed-in customers only;
+  - ServicePro website: `/worker/support/assistant` (`shared/src/provider/providerRoutes.jsx`), `/partner/support/assistant` and `/shop/support/assistant` (`servicepro/src/App.jsx`), each behind its own role's guard.
+
+  The website uses the signed-in token like the apps; it sends no account id, owner or audience (see `tests/ai-support-web-contexts.test.js`).
+- **Polling** (apps and websites), only while the screen is visible and the conversation is open: every 4 s while a sent message awaits its answer (up to 30 s), every 10 s while a team member has the chat, otherwise every 20 s. The chat shows team replies as "ZAPPYONE TEAM" (never as the AI) and a banner while a team member has it. It loads the latest page of messages and older pages on "Load earlier messages".
 
 ## API
 
@@ -71,14 +78,14 @@ The token decides who is asking. No endpoint accepts an account id.
 
 | Method and path | Who | Notes |
 |---|---|---|
-| `GET /api/ai-support/status` | user, worker, shop, event_partner | `{ enabled, name, isAI: true, disclosure, suggestions[] }`. Suggestions depend on the role, and offer only what that role's tools can look up (no payout suggestion for shops or event partners). |
+| `GET /api/ai-support/status` | user, worker, shop, event_partner | `{ enabled, name, isAI: true, disclosure, suggestions[] }`. Suggestions depend on the role, and offer only what that role's tools can look up (no payout suggestion for shops or event partners). `enabled` is a **readiness signal at the moment of the call**: the switch is on, the limiter's Redis is ready and the budget is enforceable. It is not a guarantee that the next message gets a model answer: that message can still be refused by the per-account limits, the platform budget (exhausted or busy), the attempt cap, or a provider failure. Clients must handle those replies whatever `/status` said. |
 | `GET /api/ai-support/conversations` | same | The caller's own conversations, latest 30. |
 | `POST /api/ai-support/conversations` | same | Creates an empty conversation. The audience comes from the role. |
-| `GET /api/ai-support/conversations/:id` | owner only | `{ conversation, messages[] }`. Anyone else gets 404. |
-| `POST /api/ai-support/conversations/:id/messages` | owner only | Body `{ text (1–1000), clientMessageId? }`. Returns `{ userMessage, assistantMessage, conversation, pending, replayed? }`. Errors: 409 `ASSISTANT_BUSY` while another turn runs; 429 `AI_RATE_LIMITED` (with `retryAfterMs`) over the per-minute cap; 429 `AI_DAILY_LIMIT` over the daily cap; 503 `AI_LIMITER_UNAVAILABLE` when the limiter's Redis is down, failing or slow; 429 `AI_BUDGET_EXHAUSTED` when the platform's daily budget is used up; 503 `AI_BUDGET_UNAVAILABLE` when the budget cannot be enforced (Redis down, failing or slow, or not configured). See [Generation limits](#generation-limits) and [Platform budget](#platform-budget-usage-and-cost). |
+| `GET /api/ai-support/conversations/:id` | owner only | `{ conversation, messages[], page: { hasMore, before, limit } }`. Anyone else gets 404. `messages` is the **latest** page, oldest first, ordered by `(createdAt, _id)` so equal times never reorder or skip. `?limit=` (default 100, max 200). For older messages pass `?before=<page.before>`: an opaque cursor naming the oldest message already shown; `hasMore` says whether there are more. A malformed cursor is 400 `BAD_CURSOR`. Team replies are caught up only on a request without `before`. |
+| `POST /api/ai-support/conversations/:id/messages` | owner only | Body `{ text (1–1000), clientMessageId? }`. Returns `{ userMessage, assistantMessage, conversation, pending, replayed? }`. Errors: 409 `ASSISTANT_BUSY` while another turn runs; 429 `AI_RATE_LIMITED` (with `retryAfterMs`) over the per-minute cap; 429 `AI_DAILY_LIMIT` over the daily cap; 503 `AI_LIMITER_UNAVAILABLE` when the limiter's Redis is down, failing or slow; 429 `AI_BUDGET_EXHAUSTED` when settled spend alone leaves no room for the day; 429 `AI_BUDGET_BUSY` (with `retryAfterMs`) when the room left is held by requests in flight and should free up shortly; 503 `AI_BUDGET_UNAVAILABLE` when the budget cannot be enforced (Redis down, failing or slow, or not configured). A refusal made before any request reached the provider gives the account's turn back. A refusal in the middle of a turn (budget or attempt cap before a later request) ends the turn with an `unavailable` reply (`retryable` for busy). See [Generation limits](#generation-limits) and [Platform budget](#platform-budget-usage-and-cost). |
 | `POST /api/ai-support/conversations/:id/escalate` | owner only | Body `{ category?, note? }`. Returns 201 `{ ticket: { id, reference, status, reused }, message, conversation }`, or 409 `ALREADY_ESCALATING` on a concurrent tap. Never depends on the AI limiter: it works with Redis down. Has its own shared limiter (12 per minute, `aisupesc`), which, like every app-wide limiter, lets requests through if Redis is down. |
 | `GET /api/<admin-slug>/support/ai/tickets/:ticketId/conversations` | admin with the `support` area | `{ ticketId, conversations: [{ conversation, messages[] }] }`, with tool names, model and latency per message. Scoped to a ticket: only conversations linked to that ticket **and** owned by the person who raised it. A conversation never handed over cannot be read. Unknown or bad ticket id → 404; a form ticket → `conversations: []`. Every read writes an admin audit entry `admin.ai_conversation_read`; if that entry cannot be written, the read is refused with 503 `AUDIT_UNAVAILABLE` and no transcript. It sits behind the existing admin guard (origin check, admin token, `adminAccess()`). Roles with `support`: super_admin, ops, support, city_manager. |
-| `POST /api/<admin-slug>/support/ai/tickets/:ticketId/takeover` and `.../release` | admin with `support:write` | Take over the chat behind a ticket (the AI stops replying; the person's messages go to the ticket), or hand it back. Same scope as the transcript route. Returns `{ ticketId, conversations: [{ id, state, changed }], changed }`. 404 for an unknown or bad id; 409 `TICKET_CLOSED` to take over a closed ticket; 409 `NO_CONVERSATION` for a ticket with no linked conversation. Audited. See [Handover](#handover). |
+| `POST /api/<admin-slug>/support/ai/tickets/:ticketId/takeover` and `.../release` | admin with `support:write` | Take over the chat behind a ticket (the AI stops replying; the person's messages go to the ticket), or hand it back. Same scope as the transcript route. Returns `{ ticketId, conversations: [{ id, state, changed }], changed }`. 404 for an unknown or bad id; 409 `TICKET_CLOSED` to take over a closed ticket; 409 `NO_CONVERSATION` for a ticket with no linked conversation; 503 `HANDBACK_INCOMPLETE` (`retryable: true`) when a team reply could not be copied into the chat, so the chat stays with the team: retrying is safe and copies each reply once. Audited. See [Handover](#handover). |
 
 | `GET /api/<admin-slug>/support/ai/usage?days=31` | admin with `support` (read) | `{ currency, pricing, budget: { configured, today, error }, days[], months[] }`. Counts and estimated costs only; never message text. |
 
@@ -95,12 +102,13 @@ These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no val
 | `AI_SUPPORT_MODELS` | empty (falls back to `AI_TEXT_MODELS`) | Comma-separated OpenRouter model slugs, tried in order. |
 | `AI_SUPPORT_TURN_BUDGET_MS` | `18000` | Time limit for one answer across all model calls. It stays under the apps' 20-second request timeout. |
 | `AI_SUPPORT_MAX_TOKENS` | `700` | Maximum tokens per model reply. |
-| `AI_SUPPORT_DAILY_LIMIT` | `150` | Model turns per account per day (resets at midnight IST), counted in Redis. If Redis is unreachable, the model is **not** called (503). |
+| `AI_SUPPORT_DAILY_LIMIT` | `150` | Model **turns** per account per day (resets at midnight IST), counted in Redis. A turn is one message answered by the model, which can take several provider requests (a fallback model, a JSON retry, a tool round). If Redis is unreachable, the model is **not** called (503). |
 | `AI_SUPPORT_PER_MINUTE` | `12` | Model turns per account per minute, counted in Redis, failing closed in the same way. |
+| `AI_SUPPORT_MAX_ATTEMPTS_PER_TURN` | `0` (off) | Most provider requests one turn may send, counting fallbacks, JSON retries and tool rounds (0–50). When reached, the turn ends with an `unavailable` reply (`AI_ATTEMPT_LIMIT`) instead of sending another request. Set it to `1` to allow exactly one provider request per turn, as in the live smoke test. |
 | `AI_SUPPORT_GLOBAL_DAILY_TOKENS` | `2000000` | Platform-wide tokens per UTC day, all accounts and servers together. `0` switches this limit off. |
 | `AI_SUPPORT_GLOBAL_DAILY_COST` | `0` (off) | Platform-wide estimated spend per UTC day, in `AI_SUPPORT_PRICING_CURRENCY`. Needs a price for every model in `AI_SUPPORT_MODELS`; otherwise the assistant does not answer. In production at least one of the two limits must be set, or the assistant does not answer. |
 | `AI_SUPPORT_BUDGET_WARN_PCT` | `80` | An ops alert once a day's use passes this share of a limit. |
-| `AI_SUPPORT_BUDGET_CALL_TOKENS` | `3000` | Tokens held per model call (a turn holds 3 calls' worth), and charged for an answer whose usage the provider did not report, or a timed-out call. |
+| `AI_SUPPORT_BUDGET_CALL_TOKENS` | `3000` | Tokens held for **each** provider request before it is sent (the first when the turn starts, each further one just before it goes out), and charged for an answer whose usage the provider did not report, or a timed-out call. |
 | `AI_SUPPORT_PRICING` | empty | Per-model prices per 1 million tokens, as JSON: `{"<model slug>":{"input":0.15,"output":0.6}}`. **Copy them from the provider's current price list.** There are no defaults; an unpriced model has no cost estimate. |
 | `AI_SUPPORT_PRICING_CURRENCY` | `USD` | The currency of the prices and the money limit (OpenRouter prices in USD). |
 | `AI_SUPPORT_FAILURE_ALERT` | `5` | Failed assistant answers within 10 minutes that raise an ops alert. |
@@ -161,6 +169,13 @@ These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no val
   - **Sender:** the admin's id is stored on the copy (`author`) and shown to the team in the transcript; the person sees "ZappyOne team", as in the ticket and the push.
   - **Once only:** each copy carries the ticket message's id, unique per conversation, so retries and concurrent syncs post it once. A copy keeps the reply's own time, so the chat stays in order.
   - **Retries:** a sync runs right after the reply, whenever the person opens the chat, and before the chat leaves `human_active` (hand-back, or a closed ticket). A reply whose first copy failed still arrives.
+  - **Complete, oldest first:** the catch-up reads the ticket's admin replies since the takeover in pages of 50, oldest first, inside the database (the ticket's message list is never loaded whole), up to 40 pages (2,000 replies). It reports whether every reply was copied.
+  - **Hand-back never drops a reply:**
+    1. catch up; if any copy failed, the chat **stays `human_active`** (admin gets 503 `HANDBACK_INCOMPLETE`; a closed ticket keeps the person's messages with the team, not the AI);
+    2. switch state only if the chat is still in the same takeover (`human_active` with the same `handoff.at`), so a concurrent takeover or hand-back is never overwritten;
+    3. catch up once more over the window ending at the switch, so a reply written during the hand-back is still copied. A failure here is logged; the next open of the chat cannot recover it, because the chat has left `human_active` (see the remaining risks in the CP1 report).
+
+    Copies are idempotent (unique `ticketMessageId`), so a retried hand-back never duplicates.
   - **Redacted** like every chat message, and **never sent to the model**: team replies are not in the model's history, before or after hand-back.
   - **Not copied:** replies written while the assistant has the chat (`ticket_open`), and anything after hand-back. Those stay on the ticket, and the person gets the existing push.
 
@@ -183,9 +198,10 @@ These use the existing `OPENROUTER_API_KEY`. No new secret is needed, and no val
   | `aisup:{<role>:<id>}:day:<IST date>` | 2 days; the day resets at midnight in India |
   | `aisup:{<role>:<id>}:res:<conversationId>:<clientMessageId>` (the marker) | 1 day |
 - **Timeouts and retries.** The 1.5 s timeout cannot cancel a script already sent. So after a 503 for a timeout, the script may still run. Redis runs scripts one at a time, so whichever of the late script and the retry runs second finds the marker and charges nothing. That message is charged exactly once. This is proven against a real Redis that is made to stall past the timeout.
-- **What is charged, exactly.** One unit per minute and per day for each message that gets a reservation; refusals are never charged.
+- **What is charged, exactly.** One unit per minute and per day for each message whose turn **reached the provider**; refusals are never charged.
+  - **A turn, not a request.** One unit pays for one model turn, however many provider requests it takes. An account limit of 1 therefore allows one turn, which may still send several requests (fallbacks, tool rounds). To cap requests, use `AI_SUPPORT_MAX_ATTEMPTS_PER_TURN` and the platform budget's per-request holds.
   - **Pays for at most one model turn.** The user message is saved before the model is called, and a saved message turns every retry into a replay.
-  - **Kept after a later failure.** A reservation made before a later failure (for example the save fails with a 500) is kept, and a retry with the same `clientMessageId` reuses it instead of paying again.
+  - **Given back when nothing was sent.** If the turn ends before any request reached the provider (the platform budget refused, the save failed with a 500, the model step failed before sending), the reservation is released: the minute and day counters go down by one and the marker is removed. The release is one atomic script (`limiter.RELEASE`) that undoes only this marker's own counters and runs at most once, so two releases never give back twice. A retry then reserves again. A release that cannot reach Redis is alerted (`limiter_release`) and the unit stays counted (over-counted, never under-counted). A turn that replayed an existing reservation (`reused`) never releases it.
   - **Retry window.** A retry after the marker has expired (1 day) is a new reservation.
   - **No id.** A message sent without a `clientMessageId` gets a one-off id and cannot be deduplicated. The apps always send one.
 - **Fails closed.** The response is 503 `AI_LIMITER_UNAVAILABLE` if any of these happens:
@@ -204,15 +220,28 @@ The app shows the 503 and the daily-limit 429 as a notice with a "Raise a ticket
 
 `ai-support/budget.js` caps the assistant across the platform: every account and every server together, per **UTC day** (it resets at 00:00 UTC, 05:30 in India). The per-account limits above still apply first.
 
-- **Reserve, then settle.** Each is one atomic Lua script, on its own hash tag (`{aisup-global}`, one Redis Cluster slot).
-  - Before the model is called, the turn holds an estimate: 3 × `AI_SUPPORT_BUDGET_CALL_TOKENS` tokens, and its cost at the dearest configured price if a money limit is set.
-  - The hold is refused, with nothing held, if used + held + this estimate would pass a limit (429 `AI_BUDGET_EXHAUSTED`).
-  - After the turn, the hold is released and the turn is charged what it used.
-- **Holds that are never settled** (a crash mid-turn, or Redis failing at settle time) expire after 2 minutes and are then **charged in full at their estimate**. The budget can be over-counted, never under-counted.
+- **Reserve, extend, settle: every provider request is held before it is sent.** Each step is one atomic Lua script, on its own hash tag (`{aisup-global}`, one Redis Cluster slot).
+  - `reserve`: before the turn's first request, it holds one request's estimate: `AI_SUPPORT_BUDGET_CALL_TOKENS` tokens, and their cost at the dearest configured price if a money limit is set.
+  - `extend`: before **each further** request of the same turn (a fallback model, a JSON retry, a tool round), the hook `beforeAttempt` in `provider.completeWithFallback` adds one more request's estimate to the turn's hold. If there is no room, that request is **not sent** and the turn ends with an `unavailable` reply.
+  - Either step is refused, with nothing added, if settled + held + this estimate would pass a limit:
+    - 429 `AI_BUDGET_EXHAUSTED` when **settled** spend alone leaves no room (used up for the day);
+    - 429 `AI_BUDGET_BUSY` (`retryAfterMs` 30 s) when the room is taken by holds of requests in flight, which free up as they settle.
+  - `settle`: after the turn, the whole hold is released once and the turn is charged what its requests used. A second settle charges nothing.
+  - Per-request counts (`attempts`) and busy refusals (`refusedBusy`) are kept per day.
+- **Hard cap.** No provider request leaves without a hold that fits the limit, so the day can be passed only by what in-flight requests use **beyond their own estimate** (a reply longer than `AI_SUPPORT_BUDGET_CALL_TOKENS`). Previously a turn held 3 requests' worth up front and its further requests were not checked.
+- **Holds that are never settled** (a crash mid-turn, or Redis failing at settle time) expire after 2 minutes and are then **charged in full at their estimate**, including every extension. The budget can be over-counted, never under-counted.
 - **Retries.** A hold is keyed by the message (`conversation:clientMessageId`), so a retry reuses its hold.
-- **Fails closed.** Redis not ready, slow (1.5 s) or failing gives 503 `AI_BUDGET_UNAVAILABLE` and no model call; `/status` reports `enabled: false`. Raising a ticket never comes here and keeps working.
-- **In-flight turns.** A turn already running when the limit is reached may finish. The limit can be passed by at most what in-flight turns use beyond their estimates.
-- **Keys** (expire 3 days after their last write): `aisup:{aisup-global}:day:<UTC date>` (used and held tokens and cost, turns, expired holds, refusals), `:hold:<date>` (hold expiries), `:amt:<date>` (each hold's estimate).
+- **Fails closed.** Redis not ready, slow (1.5 s) or failing gives 503 `AI_BUDGET_UNAVAILABLE` and no model call; `/status` reports `enabled: false`. The same is true before a further request: if `extend` cannot reach Redis, that request is not sent. Raising a ticket never comes here and keeps working.
+- **Partial usage reports.** When the provider reports only some token counts:
+  - prompt and completion → exact;
+  - a total and one side → exact, the other side derived;
+  - prompt only → the completion is charged at `AI_SUPPORT_MAX_TOKENS`, marked `estimated`;
+  - completion only → the prompt is charged at `AI_SUPPORT_BUDGET_CALL_TOKENS`, marked `estimated`;
+  - nothing → the per-call estimate, marked `estimated`.
+
+  A missing count is never treated as an exact zero.
+- **Keys** (expire 3 days after their last write): `aisup:{aisup-global}:day:<UTC date>` (settled and held tokens and cost, turns, requests, expired holds, refusals, busy refusals), `:hold:<date>` (hold expiries), `:amt:<date>` (each hold's estimate).
+- **Today's figures** (admin usage view and `budget.status()`): settled spend, held for requests in flight, remaining room, and a state: `open`, `busy` (no room now, but only because of holds) or `spent` (settled spend has used it up). Each is shown separately; a figure that could not be read shows as unavailable.
 
 **What a request is charged** (`usage.js`), one row per HTTP attempt in `aisupportusages`:
 
@@ -230,9 +259,9 @@ The "nothing" rows are an assumption about the provider's billing, not something
 - they are only as right as the configured prices, which must be copied from the provider and updated when it changes them;
 - prices are keyed by the model slug ZappyOne asked for; a router may serve, and bill, another model;
 - discounts, cached-token prices and per-request fees are not modelled; estimated tokens are priced at the model's dearer rate;
-- when the provider reports its own cost (OpenRouter `usage.cost`), it is stored as `providerCost`, so the two can be reconciled. Nothing extra is requested from the provider to get it.
+- when the provider reports its own cost (OpenRouter `usage.cost`), it is stored as `providerCost`, so the two can be reconciled. OpenRouter reports it in **USD** whatever `AI_SUPPORT_PRICING_CURRENCY` is; the usage view returns `providerCostCurrency: 'USD'` and admin labels it so. Nothing extra is requested from the provider to get it.
 
-**Usage rows** hold ids, the model, the outcome, HTTP status, token counts, what was charged, estimated cost, the provider's cost and latency. They never hold message text, prompts, keys or headers, and are kept 400 days. `GET /api/<admin-slug>/support/ai/usage` and the admin Support page show daily and monthly totals and today's budget.
+**Usage rows** hold ids, the model, the outcome, HTTP status, token counts (prompt, completion, and the total when reported), what was charged, estimated cost, the provider's cost and latency. They never hold message text, prompts, keys or headers, and are kept 400 days. `GET /api/<admin-slug>/support/ai/usage` and the admin Support page show daily and monthly totals and today's budget.
 
 ## Alerts
 
@@ -242,11 +271,13 @@ Through the existing admin ops alerts (`admin/ops-alerts`, the to-do bell); no n
 |---|---|---|---|
 | Breaker open | `ai-support:breaker-open` | the assistant's own breaker opens (5 failures in a row) | yes |
 | Repeated failures | `ai-support:provider-failures` | `AI_SUPPORT_FAILURE_ALERT` failed answers within 10 minutes | no |
-| Budget warning | `ai-support:budget-warn:<UTC day>` | the day passes `AI_SUPPORT_BUDGET_WARN_PCT` of a limit | no |
-| Budget used up | `ai-support:budget-exhausted:<UTC day>` | a limit is reached | yes |
+| Budget warning | `ai-support:budget-warn:<UTC day>` | **settled** spend passes `AI_SUPPORT_BUDGET_WARN_PCT` of a limit; the text also gives the share held for requests in flight, separately | no |
+| Budget used up | `ai-support:budget-exhausted:<UTC day>` | settled spend has reached a limit (`AI_BUDGET_EXHAUSTED`) | yes |
+| Budget busy | `ai-support:budget-busy:<UTC day>` | a request was refused only because holds of requests in flight fill the room (`AI_BUDGET_BUSY`); temporary, it clears as they settle | no |
 | Budget unavailable | `ai-support:accounting:redis` | the budget's Redis is down, slow or failing (the assistant is not answering) | yes |
 | Limits unavailable | `ai-support:accounting:limiter` | the per-account limiter's Redis is unavailable | yes |
 | Settle or record failed | `ai-support:accounting:settle`, `:usage_record` | a hold could not be settled (it will be charged at its estimate), or usage rows were not saved | no |
+| Turn not given back | `ai-support:accounting:limiter_release` | an account's turn that sent nothing could not be released; it stays counted against that person (over-counted) | no |
 | Budget not enforceable | `ai-support:budget-config` | on, but no limit in production, or a money limit without a price for every model | yes |
 | On in production | `ai-support:enabled-in-production` | at start-up in production with the assistant on (urgent if the budget is not enforceable) | no |
 | Bad switch value | `ai-support:switch-invalid` | at start-up in production, `AI_SUPPORT_ENABLED` is not true/false/1/0 (the assistant is off) | no |
@@ -274,7 +305,11 @@ To switch it off: set `AI_SUPPORT_ENABLED=false` (or remove it) and restart. Tic
 
 It also runs the budget scripts on real Redis: a turn through the API settles correctly and its keys expire; 40 concurrent holds against room for exactly 7 grant exactly 7; a retried hold is reused, a second settle charges nothing, and an expired hold is charged once.
 
+It also covers, on real Redis: per-request extensions of one hold, racing releases of an account's turn giving it back exactly once, and a budget refusal through the API giving the account's turn back.
+
 It needs the `redis-server` binary (`REDIS_SERVER_BIN`, or on `PATH`). Without it the suite is skipped with a warning; `AI_SUPPORT_REDIS_IT=required` makes a missing binary fail instead. In CI, the workflow `.github/workflows/ai-support-redis.yml` (job `server-redis-it`) installs the binary, stops the system service and checks nothing answers on 6379, then runs this suite with `AI_SUPPORT_REDIS_IT=required`. It runs on pushes to `main` and `ashhtech`, on pull requests into `main` and `checkpoint-main*`, and on demand, and is given no secrets. The `server` job in `ci.yml` has no binary, so the suite skips there.
+
+**Running a workflow on demand** (`workflow_dispatch`, Actions → the workflow → Run workflow) needs the workflow file **on the default branch** (`main`). GitHub lists a workflow, and offers the Run button, only once its file exists there; a workflow added or changed only on `ashhtech` cannot be dispatched by hand until it is merged. Until then it runs only on its push and pull-request triggers. Once it is on `main`, the Run button can pick any branch, and the run uses that branch's copy of the file.
 
 With a real `ready` Redis, the app-wide `rate-limit-redis` limiter also switches on. This is existing behaviour and unchanged.
 
@@ -284,11 +319,14 @@ No real OpenRouter call has been made. One single-request check is needed before
 
 1. **Key.** A separate OpenRouter key with a small hard credit limit (for example $1), never the production key. Set it as `OPENROUTER_API_KEY` in the local shell only, never in a committed file.
 2. **One model.** Set `AI_SUPPORT_MODELS` to exactly one chosen model slug, so a fallback cannot multiply calls.
-3. **Isolated data stores.** A local or throwaway MongoDB (`MONGO_URI`) and a local Redis (`REDIS_URL`) that reports `ready`; with no Redis the limiter correctly refuses with 503. Never production or staging databases. `AI_SUPPORT_PER_MINUTE=1` and `AI_SUPPORT_DAILY_LIMIT=1` cap it at one call; set `AI_SUPPORT_GLOBAL_DAILY_TOKENS` to a small figure (for example `20000`) as a second cap.
+3. **Isolated data stores.** A local or throwaway MongoDB (`MONGO_URI`) and a local Redis (`REDIS_URL`) that reports `ready`; with no Redis the limiter correctly refuses with 503. Never production or staging databases.
+   - `AI_SUPPORT_PER_MINUTE=1` and `AI_SUPPORT_DAILY_LIMIT=1` cap the account at **one turn**. A turn can still send several provider requests (a JSON retry, a tool round, a fallback), so these alone do not mean one request.
+   - `AI_SUPPORT_MAX_ATTEMPTS_PER_TURN=1` caps that turn at **one provider request**. With one model in `AI_SUPPORT_MODELS` there is then exactly one outbound request.
+   - `AI_SUPPORT_GLOBAL_DAILY_TOKENS` set to a small figure as a third cap. It must be at least one request's hold (`AI_SUPPORT_BUDGET_CALL_TOKENS`, 3000 by default), for example `5000`: a figure below one hold refuses the turn with `AI_BUDGET_EXHAUSTED`.
 4. **SMS off.** Use a test account created directly in the local DB with a locally signed token, so no OTP or real SMS is sent.
 5. **One request.** `POST /api/ai-support/conversations` and then exactly one `POST /api/ai-support/conversations/:id/messages` with `{ "text": "How do refunds work?" }`.
 6. **Expected.** 200 with `assistantMessage.kind` = `answer` (or `clarify`); `model` is the configured slug; `latencyMs` is under `AI_SUPPORT_TURN_BUDGET_MS`. A second message returns 429 `AI_RATE_LIMITED` without a model call. If the reply is `unavailable`, read the server log for the `ProviderError` code (`UNAVAILABLE` = key or credit, `RATE_LIMITED`, `TIMEOUT`, `EMPTY`, `REJECTED`).
-7. **Check afterwards.** The saved user message is redacted; there is no breaker trip (`breaker.stateOf('openrouter').openUntil === 0`); the OpenRouter dashboard shows exactly one request; then revoke the test key.
+7. **Check afterwards.** The saved user message is redacted; there is no breaker trip (`breaker.stateOf('openrouter:ai-support').openUntil === 0`); `aisupportusages` holds exactly **one** row for the turn (one row per outbound request), and the budget's day hash shows `attempts` = 1 and no held tokens left; the OpenRouter dashboard shows exactly one request; then revoke the test key.
 
 ## Schema changes
 
@@ -296,7 +334,7 @@ All changes are additive. No migration is needed, and nothing was run against an
 
 - `SupportTicket`: new optional `source` (`'app'`, the default, or `'ai_assistant'`) and `aiConversationId`, which is indexed. Existing tickets read as `source: 'app'`.
 - `AiSupportMessage`: role `team` and kind `team_reply`, with optional `author` and `ticketMessageId`; a unique partial index on `{ conversationId, ticketMessageId }` makes team-reply copies idempotent. `AiSupportConversation.handoff.by`.
-- New collection `aisupportusages` (indexes on `day`, and a 400-day TTL on `createdAt`).
+- New collection `aisupportusages` (indexes on `day`, and a 400-day TTL on `createdAt`). Optional `totalTokens` (the provider's reported total, null when not reported); older rows simply lack it.
 - New collections `aisupportconversations` and `aisupportmessages`. Mongoose builds their indexes at startup (`autoIndex` is on, the default). The unique partial index on `clientMessageId` is what makes concurrent retries of one message safe, so it must exist in every environment. `bootstrap:indexes` (`scripts/create-indexes.js`) does **not** cover these collections or `SupportTicket`; if `autoIndex` is ever switched off, add them there first.
 
 ## Tests
@@ -313,10 +351,17 @@ AI_SUPPORT_REDIS_IT=required npx jest --forceExit tests/ai-support-*.test.js
 | `ai-support-safety.test.js` | 45 | Real redaction, guard, triage and prompt code. Knowledge retrieval runs against in-memory MongoDB. The real readiness check fails closed. The production switch: off unless true/1; a bad value is off, flagged, and never stops the API. |
 | `ai-support-api.test.js` | 35 | Real app, routes, authentication and in-memory MongoDB; the model is mocked. Includes the ticket-scoped admin transcript, the `source` field in the admin list, one audit entry per read and none for a refused read, a read refused when its audit entry cannot be written, admin reply on an AI ticket, and a 120-message transcript. |
 | `ai-support-limiter.test.js` | 25 | Real app and MongoDB; the model is mocked. Redis is the in-process mock, which runs the Lua script and stands in for a connected client through `limiter.deps.isReady`. Covers every script failure mode, a hang, the caps with refusals counting nothing, retries, a late script in either order, concurrency and lock release. |
-| `ai-support-redis.integration.test.js` | 15 | The limiter and the budget scripts against a real, isolated local `redis-server` (see [Real Redis](#real-redis)). |
+| `ai-support-redis.integration.test.js` | 18 | The limiter and the budget scripts against a real, isolated local `redis-server` (see [Real Redis](#real-redis)). |
 | `ai-support-breaker.test.js` | 6 | The assistant, admin AI and ZappyLens through their real entry points with `fetch` mocked: each feature's outage rests only its own breaker (Lens and admin AI still share theirs, as before). The assistant's breaker opening raises its alert; Lens failures do not. |
-| `ai-support-budget.test.js` | 18 | The budget, usage accounting and alerts against the in-process Redis (same Lua) and in-memory MongoDB: reserve and settle, retries, token and money limits, 50 concurrent holds, UTC midnight, expired holds, Redis down, failing, slow and recovering, missing usage, production configuration, and alert de-duplication. |
+| `ai-support-budget.test.js` | 26 | The budget, usage accounting and alerts against the in-process Redis (same Lua) and in-memory MongoDB, with the clock frozen (`jest.useFakeTimers().setSystemTime`), so settlement never depends on the real date: reserve, extend and settle, busy versus exhausted, retries, token and money limits, 50 concurrent holds and concurrent extensions, the per-turn attempt cap, UTC midnight, expired holds, Redis down, failing, slow and recovering (including between requests), missing and partial usage, production configuration, settled versus held alerts, and alert de-duplication. |
 | `ai-support-release.test.js` | 17 | Real app and MongoDB, the model mocked: team replies in a taken-over chat (labelling, order, once only, catch-up, ownership, hand-back, resolved tickets, redaction, access, nothing in the logs), the budget through `send` (exhausted, Redis failing and recovering, production with no limit), the admin usage view and its access. |
+| `ai-support-attempts.test.js` | 9 | The **real provider** with `fetch` mocked, through the real app: every outbound request (fallbacks, a tool round) is held before it is sent; room for exactly one request sends exactly one; the hold cap and `AI_SUPPORT_MAX_ATTEMPTS_PER_TURN=1`; Redis failing between requests stops the next one; an up-front refusal sends nothing and gives the account's turn back; busy is a retryable 429 with no "used up" alert; a resting breaker. |
+| `ai-support-handover.test.js` | 14 | Real app and MongoDB, the model mocked: `get_booking` matched by reference and owner in the database (orders by id tail, pros by their own field), bounded ticket reads, message pages (latest page, walking every page with equal timestamps, limits, a bad cursor, a stranger's 404), a 120-reply catch-up, a partly failed hand-back kept with the team then retried without duplicates, and a reply racing the hand-back still copied. |
+| `ai-support-web-contexts.test.js` | 7 | Real app, routes and authentication, the model mocked: the four roles (customer; worker, shop and event partner for ServicePro) each see only their own conversations in their own audience; read, send and escalate on another's conversation are 404 and write nothing; one id signed under two roles is two people; an owner or audience in the body is ignored; admin tokens and unknown roles are refused; switched off, a message gets `unavailable` with no model call, no usage row and no Redis key. |
+
+With `support-chat.test.js` and `support-complete.test.js`, the AI support set is 13 suites and 225 tests.
+
+Outside the server: `node --test shared/src/support/assistantChat.test.js admin/src/features/support/aiUsage/format.test.js` (12 tests: the shared chat rules and the admin usage formatting).
 
 The tests have not been run against the real OpenRouter service.
 
