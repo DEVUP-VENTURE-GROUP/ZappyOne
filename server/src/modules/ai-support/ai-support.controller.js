@@ -8,7 +8,8 @@ module.exports = {
   status: wrap(async (req, res) => res.json(svc.status(ctxOf(req)))),
   list: wrap(async (req, res) => res.json({ conversations: await svc.list(ctxOf(req)) })),
   create: wrap(async (req, res) => res.status(201).json({ conversation: await svc.create(ctxOf(req)) })),
-  get: wrap(async (req, res) => res.json(await svc.get(ctxOf(req), req.params.id))),
+  // ?before=<cursor> for the page before it, ?limit=1..200 (default 100). No cursor: the latest page.
+  get: wrap(async (req, res) => res.json(await svc.get(ctxOf(req), req.params.id, { before: req.query.before, limit: req.query.limit }))),
   send: wrap(async (req, res) => res.json(await svc.send(ctxOf(req), req.params.id, req.body))),
   escalate: wrap(async (req, res) => res.status(201).json(await svc.escalate(ctxOf(req), req.params.id, req.body))),
   // Each read is in the admin audit log: who read which ticket's assistant conversation.

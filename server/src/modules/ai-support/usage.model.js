@@ -9,8 +9,9 @@ const mongoose = require('mongoose');
  * Holds no message text, no prompt, no key and no headers: only ids, counts,
  * codes and timings. Kept 400 days for monthly reporting.
  *
- * chargedTokens / costNano are what the budget counted: the reported tokens, or
- * the per-call estimate when the provider reported none (estimated: true).
+ * chargedTokens / costNano are what the budget counted: the reported tokens, or an
+ * estimate (estimated: true) when the provider reported none or only part of them
+ * (usage.js tokensOf). A missing count is stored as null, never as 0.
  * costNano is null when the model has no configured price (pricing.js).
  */
 const usageSchema = new mongoose.Schema(
@@ -28,12 +29,13 @@ const usageSchema = new mongoose.Schema(
     sent: { type: Boolean, default: true },                // false: refused before sending (breaker resting)
     promptTokens: { type: Number, default: null },
     completionTokens: { type: Number, default: null },
+    totalTokens: { type: Number, default: null },         // the provider's own total, when it sends one
     usageReported: { type: Boolean, default: false },
     chargedTokens: { type: Number, default: 0 },
     costNano: { type: Number, default: null },
     estimated: { type: Boolean, default: false },
     currency: { type: String, default: null },
-    providerCost: { type: Number, default: null },         // the provider's own figure, when it reports one
+    providerCost: { type: Number, default: null },         // the provider's own figure, when it reports one: always USD (OpenRouter credits), whatever `currency` is
     latencyMs: { type: Number, default: null },
   },
   { timestamps: { createdAt: true, updatedAt: false } },

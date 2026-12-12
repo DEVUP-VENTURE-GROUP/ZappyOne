@@ -100,14 +100,16 @@ const openrouter = {
 
 /**
  * Token counts from an OpenAI-compatible `usage` block, or null when the provider sent none.
- * `cost` is kept only if the provider itself reports it (OpenRouter may); it is never computed here.
+ * Each count is kept only as reported: a missing one stays null, never 0 (ai-support/usage.js
+ * decides how a missing count is charged). `cost` is kept only if the provider itself reports it
+ * (OpenRouter reports it in USD credits); it is never computed here.
  */
 function usageOf(data) {
   const u = data?.usage;
   if (!u || typeof u !== 'object') return null;
   const n = (v) => (Number.isFinite(v) && v >= 0 ? Math.round(v) : null);
-  const out = { promptTokens: n(u.prompt_tokens), completionTokens: n(u.completion_tokens) };
-  if (out.promptTokens === null && out.completionTokens === null) return null;
+  const out = { promptTokens: n(u.prompt_tokens), completionTokens: n(u.completion_tokens), totalTokens: n(u.total_tokens) };
+  if (out.promptTokens === null && out.completionTokens === null && out.totalTokens === null) return null;
   if (Number.isFinite(u.cost) && u.cost >= 0) out.providerCost = u.cost;
   return out;
 }
@@ -120,20 +122,34 @@ function getProvider(name = 'openrouter') {
   return p;
 }
 
+/** One attempt's timeout within the overall deadline; throws (the last error, or TIMEOUT) when too little is left. */
+function attemptTimeout(deadline, timeoutMs, last) {
+  const wanted = timeoutMs || 15000;
+  if (!deadline) return wanted;
+  const left = deadline - Date.now();
+  if (left < 1500) throw last || new ProviderError('TIMEOUT', 'No time left for the model', { retryable: true });
+  return Math.min(wanted, left);
+}
+
 /**
  * Try each model in order and return the first answer. A model that rejects
  * `json` (400) is asked once more without it. UNAVAILABLE stops at once: the
  * same key serves every model. `deadline` (epoch ms) caps the whole attempt.
+ *
+ * `beforeAttempt` (optional, async): awaited before EVERY outbound request,
+ * the fallbacks and the retry without json included. If it throws, nothing is
+ * sent and its error ends the call unchanged: a caller with a spending limit
+ * reserves each request there (ai-support/budget.js attemptGate), so no request
+ * leaves without its own reservation. Callers without it behave as before.
  */
-async function completeWithFallback({ provider = 'openrouter', models, deadline = null, ...opts }) {
+async function completeWithFallback({ provider = 'openrouter', models, deadline = null, beforeAttempt = null, ...opts }) {
   const p = getProvider(provider);
   if (!p.enabled()) throw new ProviderError('UNAVAILABLE', 'AI is not configured');
   let last = null;
   for (const model of models) {
     for (const json of opts.json ? [true, false] : [false]) {
-      const left = deadline ? deadline - Date.now() : null;
-      if (left !== null && left < 1500) throw last || new ProviderError('TIMEOUT', 'No time left for the model', { retryable: true });
-      const timeoutMs = left !== null ? Math.min(opts.timeoutMs || 15000, left) : (opts.timeoutMs || 15000);
+      const timeoutMs = attemptTimeout(deadline, opts.timeoutMs, last);
+      if (beforeAttempt) await beforeAttempt({ model, json });
       try {
         return await p.complete({ ...opts, model, json, timeoutMs });
       } catch (e) {

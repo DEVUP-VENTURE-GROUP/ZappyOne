@@ -266,7 +266,7 @@ describe('a reservation that lands after the timeout is never charged twice', ()
     expect(first.body.code).toBe('AI_LIMITER_UNAVAILABLE');
     expect(provider.completeWithFallback).not.toHaveBeenCalled();
     expect(await dayCount(p)).toBe(0); // still "in flight"
-    expect(await release()).toEqual(['ok', 1, 1]); // the late script charged once and left its marker
+    expect((await release()).slice(0, 3)).toEqual(['ok', 1, 1]); // the late script charged once and left its marker
 
     const retry = await say(p, 'hello', { clientMessageId: 'late-1' });
     expect(retry.status).toBe(200);
@@ -282,7 +282,7 @@ describe('a reservation that lands after the timeout is never charged twice', ()
     const release = holdScript();
     expect((await say(p, 'hello', { clientMessageId: 'late-2' })).status).toBe(503);
     expect((await say(p, 'hello', { clientMessageId: 'late-2' })).status).toBe(200);
-    expect(await release()).toEqual(['reused', 1, 1]);
+    expect((await release()).slice(0, 3)).toEqual(['reused', 1, 1]);
     expect(await dayCount(p)).toBe(1);
     expect(await minuteCount(p)).toBe(1);
   });
@@ -303,13 +303,16 @@ describe('the lock is released on every path', () => {
     expect(first.status).toBe(200); // the orchestrator turns any model failure into a calm "try again"
     expect(first.body.assistantMessage.kind).toBe('unavailable');
     expect(await lockFree(p)).toBe(true);
+    // It failed before any request reached the provider, so the person's turn is given back (limiter.releaseTurn).
+    expect(await dayCount(p)).toBe(0);
     jest.spyOn(Message, 'create').mockRejectedValueOnce(new Error('db down'));
     expect((await say(p, 'two', { clientMessageId: 'db-1' })).status).toBe(500);
     expect(await lockFree(p)).toBe(true);
-    expect(await dayCount(p)).toBe(2); // the reservation was made before the save failed
+    // Likewise the turn reserved before the save failed...
+    expect(await dayCount(p)).toBe(0);
     const retry = await say(p, 'two', { clientMessageId: 'db-1' });
     expect(retry.status).toBe(200);
-    expect(await dayCount(p)).toBe(2); // and the retry reuses it: not charged twice
+    expect(await dayCount(p)).toBe(1); // ...and the retry, which does reach it, is charged once
     expect((await say(p, 'three')).status).toBe(200);
   });
 

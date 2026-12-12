@@ -282,13 +282,55 @@ maybe('AI limiter on a real, isolated, local Redis', () => {
   });
 
   test('budget atomicity: 40 concurrent holds against room for exactly 7 grant exactly 7', async () => {
-    config.aiSupport.budget = { ...limits.budget, dailyTokens: 7 * 3 * limits.budget.callTokens, dailyCost: 0 };
+    config.aiSupport.budget = { ...limits.budget, dailyTokens: 7 * limits.budget.callTokens, dailyCost: 0 };
     const now = Date.now();
     const res = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => budget.reserve({ conversationId: 'cc', clientMessageId: `c${i}`, now })));
     expect(res.filter((r) => r.status === 'fulfilled')).toHaveLength(7);
-    expect(res.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'AI_BUDGET_EXHAUSTED')).toBe(true);
+    // The room is held by requests in flight, not spent: busy, never "used up".
+    expect(res.filter((r) => r.status === 'rejected').every((r) => r.reason.code === 'AI_BUDGET_BUSY')).toBe(true);
     const st = await budget.status(budget.utcDay(now));
-    expect(st).toMatchObject({ heldTokens: 7 * 3 * limits.budget.callTokens, turns: 7, refused: 33 });
+    expect(st).toMatchObject({ heldTokens: 7 * limits.budget.callTokens, turns: 7, refused: 33, refusedBusy: 33, state: 'busy' });
+  });
+
+  test('per-request holds on real Redis: 30 concurrent extends of 3 turns against room for 4 more grant exactly 4', async () => {
+    const call = limits.budget.callTokens;
+    config.aiSupport.budget = { ...limits.budget, dailyTokens: 7 * call, dailyCost: 0 };
+    const now = Date.now();
+    const holds = await Promise.all([0, 1, 2].map((i) => budget.reserve({ conversationId: 'ex', clientMessageId: `e${i}`, now })));
+    const res = await Promise.allSettled(Array.from({ length: 30 }, (_, i) => budget.extend(holds[i % 3], now + i)));
+    expect(res.filter((r) => r.status === 'fulfilled')).toHaveLength(4);
+    let st = await budget.status(budget.utcDay(now));
+    expect(st).toMatchObject({ heldTokens: 7 * call, attempts: 7, turns: 3 });
+    for (const h of holds) await budget.settle(h, { tokens: 100 }, now + 100);
+    st = await budget.status(budget.utcDay(now));
+    expect(st).toMatchObject({ heldTokens: 0, usedTokens: 300, state: 'open' });
+  });
+
+  test('account turn given back on real Redis: once, however many releases race; a fresh reservation after it', async () => {
+    const p = await person();
+    const r = await limiter.reserveTurn(p.ctx, { conversationId: p.id, clientMessageId: 'rel-1' });
+    const k = keys(p, 'rel-1');
+    expect(await count(k.day)).toBe(1);
+    // Ten copies of the same reservation released at once (separate objects, so only Redis can stop a double refund).
+    const outcomes = await Promise.all(Array.from({ length: 10 }, () => limiter.releaseTurn({ ...r, released: false })));
+    expect(outcomes.filter((o) => o === 'released')).toHaveLength(1);
+    expect(outcomes.filter((o) => o === 'gone')).toHaveLength(9);
+    expect(await count(k.day)).toBe(0);
+    expect(await count(k.minute)).toBe(0);
+    expect(await admin.exists(k.reservation)).toBe(0);
+    expect((await limiter.reserveTurn(p.ctx, { conversationId: p.id, clientMessageId: 'rel-1' })).outcome).toBe('ok');
+    expect(await count(k.day)).toBe(1);
+  });
+
+  test('budget refused through the API on real Redis: the account turn is given back, no model call', async () => {
+    config.aiSupport.budget = { ...limits.budget, dailyTokens: limits.budget.callTokens - 1, dailyCost: 0 };
+    const p = await person();
+    const r = await say(p, 'hello', { clientMessageId: 'bud-ref' });
+    expect(r.status).toBe(429);
+    expect(r.body.code).toBe('AI_BUDGET_EXHAUSTED');
+    const k = keys(p, 'bud-ref');
+    expect(await count(k.day)).toBe(0);
+    expect(await admin.exists(k.reservation)).toBe(0);
   });
 
   test('budget on real Redis: a retried hold is reused, a second settle charges nothing, an expired hold is charged once', async () => {

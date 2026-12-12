@@ -11,7 +11,8 @@ const Message = require('./message.model');
 const { redact } = require('./redact');
 const { answerTurn, enabled } = require('./orchestrator');
 const { triage } = require('./triage');
-const { reserveTurn, ready: limiterReady } = require('./limiter');
+const config = require('../../config');
+const { reserveTurn, releaseTurn: limiterRelease, ready: limiterReady } = require('./limiter');
 const escalation = require('./escalation');
 const budget = require('./budget');
 const usage = require('./usage');
@@ -21,6 +22,7 @@ const teamReplies = require('./team-replies');
 const AUDIENCE = { user: 'customer', worker: 'servicepro', shop: 'servicepro', event_partner: 'servicepro' };
 const LOCK_MS = 30_000;
 const HISTORY_KINDS = ['text', 'answer', 'clarify', 'escalation_offer'];
+const HISTORY_LIMIT = 10;
 
 const DISCLOSURE = 'I\'m the ZappyOne Assistant, an AI. I can explain how ZappyOne works, check your own bookings and tickets, and raise a ticket with the human team. I can\'t issue refunds, change payouts or make account decisions. Please don\'t share Aadhaar, card, bank details or OTPs here.';
 // Per role, so a suggestion only offers what that role's tools can look up (payouts are a pro's alone; tools.js).
@@ -81,12 +83,48 @@ async function load(ctx, id) {
   return c;
 }
 
-async function get(ctx, id) {
+// A page of messages: the LATEST page by default, in display order (oldest first), and a cursor for the page before it.
+const PAGE = { size: 100, max: 200 };
+const badCursor = () => Object.assign(new Error('That page link is not valid. Reload the conversation.'), { status: 400, code: 'BAD_CURSOR' });
+
+/** Opaque cursor for "messages before this one": its time and id, so equal times still have one order. */
+const cursorOf = (m) => Buffer.from(`${new Date(m.createdAt).getTime()}.${m._id}`).toString('base64url');
+function decodeCursor(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const [ms, id] = Buffer.from(String(raw), 'base64url').toString('utf8').split('.');
+  if (!/^\d{1,15}$/.test(ms || '') || !mongoose.isValidObjectId(id) || String(id).length !== 24) throw badCursor();
+  return { at: new Date(Number(ms)), id: new mongoose.Types.ObjectId(id) };
+}
+
+/**
+ * Up to `limit` messages before the cursor (or the latest), ordered by (createdAt, _id): the id breaks ties
+ * between messages saved in the same millisecond, so no message is skipped or shown twice across pages.
+ */
+async function messagePage(conversationId, { before = null, limit = PAGE.size } = {}) {
+  const size = Math.min(Math.max(Number.parseInt(limit, 10) || PAGE.size, 1), PAGE.max);
+  const filter = { conversationId };
+  if (before) filter.$or = [{ createdAt: { $lt: before.at } }, { createdAt: before.at, _id: { $lt: before.id } }];
+  const rows = await Message.find(filter).sort({ createdAt: -1, _id: -1 }).limit(size + 1).lean();
+  const hasMore = rows.length > size;
+  const page = rows.slice(0, size).reverse();
+  return { messages: page, hasMore, before: hasMore && page.length ? cursorOf(page[0]) : null };
+}
+
+/**
+ * A conversation and one page of its messages. Without `before`: the latest page (what the app shows and
+ * polls); with it: the page just before that cursor, for "earlier messages".
+ */
+async function get(ctx, id, { before = null, limit = PAGE.size } = {}) {
+  const cursor = decodeCursor(before);
   const c = await load(ctx, id);
   // Taken over: bring in any team reply not copied yet (team-replies.js), so the person sees it here.
-  if (c.handoff?.state === 'human_active') await teamReplies.syncConversation(c);
-  const messages = await Message.find({ conversationId: c._id }).sort({ createdAt: 1 }).limit(200).lean();
-  return { conversation: await conversationView(c), messages: messages.map(messageView) };
+  if (!cursor && c.handoff?.state === 'human_active') await teamReplies.syncConversation(c);
+  const page = await messagePage(c._id, { before: cursor, limit });
+  return {
+    conversation: await conversationView(c),
+    messages: page.messages.map(messageView),
+    page: { hasMore: page.hasMore, before: page.before, limit: Math.min(Math.max(Number.parseInt(limit, 10) || PAGE.size, 1), PAGE.max) },
+  };
 }
 
 /** A retried send (same clientMessageId) returns what the first one produced, and costs no model turn. */
@@ -95,25 +133,18 @@ async function replay(conv, userMsg) {
   return { userMessage: messageView(userMsg), assistantMessage: answer ? messageView(answer) : null, pending: !answer, replayed: true };
 }
 
+/** The reply to an earlier send of the same message, if there was one. */
+async function replayIfSeen(conv, clientMessageId, viewOf) {
+  if (!clientMessageId) return null;
+  const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
+  return prior ? { ...(await replay(conv, prior)), conversation: await conversationView(viewOf) } : null;
+}
+
 const BUSY = () => Object.assign(new Error('Still answering your last message. One moment.'), { status: 409, code: 'ASSISTANT_BUSY' });
+const CLOSED_CONVERSATION = () => Object.assign(new Error('This conversation is closed. Start a new one.'), { status: 409, code: 'CONVERSATION_CLOSED' });
 
-/**
- * One message, in this order, so that only a real model call is ever counted:
- *   1. a retry of a message already received is answered from the database
- *   2. the conversation lock (a refused, busy request costs nothing)
- *   3. decide whether the model will be called (not for a handed-over
- *      conversation, a safety/"talk to a person" triage, or a switched-off assistant)
- *   4. only then reserve a turn: fails closed (limiter.js) before anything is saved
- *   5. save, answer, save; the lock is released on every path
- */
-async function send(ctx, id, { text, clientMessageId = null }) {
-  const conv = await load(ctx, id);
-  if (clientMessageId) {
-    const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
-    if (prior) return { ...(await replay(conv, prior)), conversation: await conversationView(conv) };
-  }
-  if (conv.status === 'closed') throw Object.assign(new Error('This conversation is closed. Start a new one.'), { status: 409, code: 'CONVERSATION_CLOSED' });
-
+/** One answer at a time per conversation: take the lock, or 409. Returns the locked conversation. */
+async function acquireLock(ctx, conv) {
   const now = new Date();
   const locked = await Conversation.findOneAndUpdate(
     { _id: conv._id, ...ownerOf(ctx), $or: [{ busyUntil: null }, { busyUntil: { $lt: now } }] },
@@ -121,97 +152,157 @@ async function send(ctx, id, { text, clientMessageId = null }) {
     { new: true },
   ).lean();
   if (!locked) throw BUSY();
+  return locked;
+}
 
-  let hold = null; // platform budget hold (budget.js), settled in finally
-  const meter = []; // every model request this turn makes (usage.js)
-  let userMsgId = null;
+/**
+ * Whether the person's message goes to the team. A taken-over chat whose ticket the team resolved or closed
+ * is handed back first (team-replies.handBack: every team reply is copied in before it leaves 'human_active');
+ * if that catch-up cannot finish, it stays with the team and the next message tries again.
+ */
+async function goesToTeam(ctx, locked) {
+  if (locked.handoff?.state !== 'human_active') return false;
+  if (await escalation.openTicketOf(ctx, locked)) return true;
+  const back = await teamReplies.handBack(locked, { 'handoff.state': 'none', 'handoff.by': null });
+  return !back.complete;
+}
+
+/**
+ * Before a model turn, in this order: the account's turn (limiter.js), then the platform budget for the turn's
+ * FIRST provider request (budget.js). Further requests (tools, fallbacks) each reserve through turn.gate.
+ * A refusal here throws; send's finally gives the account's turn back (nothing reached the provider).
+ */
+async function reserveModelTurn(ctx, conv, clientMessageId, turn) {
+  turn.reservation = await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
+  turn.hold = await budget.reserve({ conversationId: conv._id, clientMessageId });
+  turn.gate = budget.attemptGate(turn.hold, { maxAttempts: config.aiSupport?.maxAttemptsPerTurn || 0 });
+  alerts.budgetShare(turn.hold.day, turn.hold.totals, budget.limits().warnPct);
+}
+
+/** Save the person's (redacted) message. A duplicate id that landed meanwhile is answered as a replay. */
+async function saveUserMessage(conv, locked, clean, clientMessageId) {
   try {
-    // The same message may have landed while we waited for the lock (two taps, one id).
-    if (clientMessageId) {
-      const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
-      if (prior) return { ...(await replay(conv, prior)), conversation: await conversationView(locked) };
-    }
-
-    const clean = redact(text);
-    let handedOver = locked.handoff?.state === 'human_active';
-    if (handedOver && !(await escalation.openTicketOf(ctx, locked))) {
-      // The team resolved or closed the ticket: the assistant answers again, and nothing goes into a closed ticket.
-      // Their last replies are copied in first, so nothing they wrote is missed.
-      await teamReplies.syncConversation(locked);
-      await Conversation.updateOne({ _id: conv._id, 'handoff.state': 'human_active' }, { $set: { 'handoff.state': 'none', 'handoff.by': null, 'handoff.at': new Date() } });
-      handedOver = false;
-    }
-    const callsModel = !handedOver && enabled() && !triage(clean.text, ctx);
-    // No model call without a reservation; a retry of the same message reuses its reservation.
-    // Then the platform-wide daily budget (budget.js): it holds an estimate now and is settled after the turn.
-    if (callsModel) {
-      await reserveTurn(ctx, { conversationId: conv._id, clientMessageId });
-      hold = await budget.reserve({ conversationId: conv._id, clientMessageId });
-      alerts.budgetShare(hold.day, hold.share, budget.limits().warnPct);
-    }
-
-    let userMsg;
-    try {
-      userMsg = await Message.create({
+    return {
+      message: await Message.create({
         conversationId: conv._id, owner: conv.owner, role: 'user', kind: 'text',
         text: clean.text, redacted: clean.redacted, clientMessageId,
-      });
-      userMsgId = userMsg._id;
-    } catch (e) {
-      if (e?.code === 11000 && clientMessageId) {
-        const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
-        return { ...(await replay(conv, prior)), conversation: await conversationView(locked) };
-      }
-      throw e;
-    }
-
-    let result;
-    if (handedOver) {
-      const ticket = await escalation.forwardToTicket(ctx, locked, clean.text);
-      result = ticket
-        ? { kind: 'notice', text: `A ZappyOne team member is handling this. Your message was added to ticket ${escalation.ticketRef(ticket._id)}.`, sources: [], toolsUsed: [], ticket: { id: ticket._id, reference: escalation.ticketRef(ticket._id), reused: true } }
-        : { kind: 'notice', text: 'A ZappyOne team member is handling this. Please reply in your ticket under Help & Support.', sources: [], toolsUsed: [] };
-    } else {
-      const history = (await Message.find({ conversationId: conv._id, _id: { $ne: userMsg._id }, kind: { $in: HISTORY_KINDS } })
-        .sort({ createdAt: -1 }).limit(10).select('role text').lean()).reverse();
-      const ticketRef = locked.handoff?.state === 'ticket_open' && locked.ticketId ? escalation.ticketRef(locked.ticketId) : null;
-      result = await answerTurn({ ctx, text: clean.text, history, ticketRef, audience: locked.audience, meter });
-    }
-
-    const answer = await Message.create({
-      conversationId: conv._id, owner: conv.owner, role: 'assistant', kind: result.kind, text: result.text,
-      sources: result.sources || [], toolsUsed: result.toolsUsed || [], retryable: Boolean(result.retryable),
-      model: result.model || null, latencyMs: result.latencyMs ?? null, replyTo: userMsg._id,
-      ...(result.ticket ? { ticket: result.ticket } : {}),
-    });
-
-    const set = { lastMessageAt: new Date() };
-    if (!locked.messageCount) set.title = clean.text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New conversation';
-    // Remember the suggested handover so "Raise a ticket" files it under the right topic.
-    if (result.kind === 'escalation_offer' && result.handoff && ['none', 'offered'].includes(locked.handoff?.state || 'none')) {
-      Object.assign(set, {
-        'handoff.state': 'offered', 'handoff.category': result.handoff.category || 'other',
-        'handoff.summary': result.handoff.summary ? String(result.handoff.summary).slice(0, 200) : null,
-        'handoff.priority': result.handoff.priority || 'normal', 'handoff.at': new Date(),
-      });
-    }
-    const updated = await Conversation.findOneAndUpdate({ _id: conv._id }, { $set: set, $inc: { messageCount: 2 } }, { new: true }).lean();
-    return { userMessage: messageView(userMsg), assistantMessage: messageView(answer), conversation: await conversationView({ ...updated, busyUntil: null }), pending: false };
+      }),
+    };
   } catch (e) {
-    const failClosed = ['AI_LIMITER_UNAVAILABLE', 'AI_BUDGET_UNAVAILABLE'].includes(e?.code);
-    if (!(e?.status >= 400 && e.status < 500) && !failClosed) logger.warn({ err: e.name, code: e.code }, '[ai-support] send failed');
-    if (e?.code === 'AI_LIMITER_UNAVAILABLE') alerts.accountingFailure('limiter');
-    if (e?.code === 'AI_BUDGET_UNAVAILABLE') {
-      if (['redis', 'timeout', 'script', 'reply'].includes(e.reason)) alerts.accountingFailure('redis', e.reason);
-      else alerts.budgetMisconfigured(e.reason);
+    if (e?.code === 11000 && clientMessageId) {
+      const prior = await Message.findOne({ conversationId: conv._id, clientMessageId }).lean();
+      return { replay: { ...(await replay(conv, prior)), conversation: await conversationView(locked) } };
     }
-    if (e?.code === 'AI_BUDGET_EXHAUSTED') alerts.budgetExhausted(e.day, e.limit);
+    throw e;
+  }
+}
+
+/** Taken over: the message goes to the open ticket; the reply is a notice, never the model. */
+async function teamTurn(ctx, locked, text) {
+  const ticket = await escalation.forwardToTicket(ctx, locked, text);
+  return ticket
+    ? { kind: 'notice', text: `A ZappyOne team member is handling this. Your message was added to ticket ${escalation.ticketRef(ticket._id)}.`, sources: [], toolsUsed: [], ticket: { id: ticket._id, reference: escalation.ticketRef(ticket._id), reused: true } }
+    : { kind: 'notice', text: 'A ZappyOne team member is handling this. Please reply in your ticket under Help & Support.', sources: [], toolsUsed: [] };
+}
+
+/** The assistant answers, with the last HISTORY_LIMIT exchanges as context; every provider request goes through turn.gate. */
+async function modelTurn(ctx, locked, text, userMsg, turn) {
+  const history = (await Message.find({ conversationId: locked._id, _id: { $ne: userMsg._id }, kind: { $in: HISTORY_KINDS } })
+    .sort({ createdAt: -1, _id: -1 }).limit(HISTORY_LIMIT).select('role text').lean()).reverse();
+  const ticketRef = locked.handoff?.state === 'ticket_open' && locked.ticketId ? escalation.ticketRef(locked.ticketId) : null;
+  const result = await answerTurn({ ctx, text, history, ticketRef, audience: locked.audience, meter: turn.meter, gate: turn.gate });
+  if (result.refusal) reportFailure(result.refusal); // refused mid-turn (budget or attempt cap): alert as the up-front refusal would
+  return result;
+}
+
+/** Save the reply and update the conversation (title, handover offer, counts). Returns the updated conversation. */
+async function recordTurn(conv, locked, clean, userMsg, result) {
+  const answer = await Message.create({
+    conversationId: conv._id, owner: conv.owner, role: 'assistant', kind: result.kind, text: result.text,
+    sources: result.sources || [], toolsUsed: result.toolsUsed || [], retryable: Boolean(result.retryable),
+    model: result.model || null, latencyMs: result.latencyMs ?? null, replyTo: userMsg._id,
+    ...(result.ticket ? { ticket: result.ticket } : {}),
+  });
+  const set = { lastMessageAt: new Date() };
+  if (!locked.messageCount) set.title = clean.text.replace(/\s+/g, ' ').trim().slice(0, 60) || 'New conversation';
+  // Remember the suggested handover so "Raise a ticket" files it under the right topic.
+  if (result.kind === 'escalation_offer' && result.handoff && ['none', 'offered'].includes(locked.handoff?.state || 'none')) {
+    Object.assign(set, {
+      'handoff.state': 'offered', 'handoff.category': result.handoff.category || 'other',
+      'handoff.summary': result.handoff.summary ? String(result.handoff.summary).slice(0, 200) : null,
+      'handoff.priority': result.handoff.priority || 'normal', 'handoff.at': new Date(),
+    });
+  }
+  const updated = await Conversation.findOneAndUpdate({ _id: conv._id }, { $set: set, $inc: { messageCount: 2 } }, { new: true }).lean();
+  return { answer, updated };
+}
+
+/** Alerts and logs for a failed or refused turn; the error itself is the response. */
+function reportFailure(e) {
+  const failClosed = ['AI_LIMITER_UNAVAILABLE', 'AI_BUDGET_UNAVAILABLE'].includes(e?.code);
+  if (!(e?.status >= 400 && e.status < 500) && !failClosed && e?.code !== 'AI_ATTEMPT_LIMIT') logger.warn({ err: e.name, code: e.code }, '[ai-support] send failed');
+  if (e?.code === 'AI_LIMITER_UNAVAILABLE') alerts.accountingFailure('limiter');
+  if (e?.code === 'AI_BUDGET_UNAVAILABLE') {
+    if (['redis', 'timeout', 'script', 'reply'].includes(e.reason)) alerts.accountingFailure('redis', e.reason);
+    else alerts.budgetMisconfigured(e.reason);
+  }
+  if (e?.code === 'AI_BUDGET_EXHAUSTED') alerts.budgetExhausted(e.day, e.limit, e.totals);
+  if (e?.code === 'AI_BUDGET_BUSY') alerts.budgetBusy(e.day, e.totals);
+}
+
+/** Whether any request of this turn was really sent to the provider (a resting breaker sends nothing). */
+const reachedProvider = (turn) => turn.meter.some((a) => a.sent !== false) || (turn.gate?.sent || 0) > turn.meter.length;
+
+/**
+ * After every send, on every path: settle the budget hold with what was really used (nothing, if the model
+ * was never called); give the account's turn back if no request reached the provider (refused by the budget,
+ * Redis failing, the save failing, the breaker resting); free the conversation's lock (only this request's).
+ */
+async function finishTurn(conv, locked, turn) {
+  const othersHold = turn.replayed && turn.hold?.outcome === 'reused'; // a duplicate that lost the race: the hold is the first request's
+  if (turn.hold && !othersHold) await usage.settleTurn(turn.hold, turn.meter, { conversationId: conv._id, messageId: turn.userMsgId, owner: conv.owner });
+  const giveBack = turn.reservation && !reachedProvider(turn) && !(turn.replayed && turn.reservation.outcome === 'reused');
+  if (giveBack && (await limiterRelease(turn.reservation)) === 'failed') alerts.accountingFailure('limiter_release');
+  await Conversation.updateOne({ _id: conv._id, busyUntil: locked.busyUntil }, { $set: { busyUntil: null } }).catch(() => {});
+}
+
+/**
+ * One message, in this order, so that only a real provider request is ever counted:
+ *   1. a retry of a message already received is answered from the database
+ *   2. the conversation lock (a refused, busy request costs nothing)
+ *   3. decide whether the model will be called (not for a handed-over conversation,
+ *      a safety/"talk to a person" triage, or a switched-off assistant)
+ *   4. only then reserve: the account's turn, then the budget for the first request
+ *      (fails closed, before anything is saved); every further request reserves itself
+ *   5. save, answer, save; finishTurn settles, gives back an unused turn and unlocks on every path
+ */
+async function send(ctx, id, { text, clientMessageId = null }) {
+  const conv = await load(ctx, id);
+  const seen = await replayIfSeen(conv, clientMessageId, conv);
+  if (seen) return seen;
+  if (conv.status === 'closed') throw CLOSED_CONVERSATION();
+  const locked = await acquireLock(ctx, conv);
+  const turn = { reservation: null, hold: null, gate: null, meter: [], userMsgId: null, replayed: false };
+  try {
+    // The same message may have landed while we waited for the lock (two taps, one id).
+    const landed = await replayIfSeen(conv, clientMessageId, locked);
+    if (landed) return landed;
+    const clean = redact(text);
+    const toTeam = await goesToTeam(ctx, locked);
+    if (!toTeam && enabled() && !triage(clean.text, ctx)) await reserveModelTurn(ctx, conv, clientMessageId, turn);
+
+    const saved = await saveUserMessage(conv, locked, clean, clientMessageId);
+    if (saved.replay) { turn.replayed = true; return saved.replay; }
+    turn.userMsgId = saved.message._id;
+
+    const result = toTeam ? await teamTurn(ctx, locked, clean.text) : await modelTurn(ctx, locked, clean.text, saved.message, turn);
+    const { answer, updated } = await recordTurn(conv, locked, clean, saved.message, result);
+    return { userMessage: messageView(saved.message), assistantMessage: messageView(answer), conversation: await conversationView({ ...updated, busyUntil: null }), pending: false };
+  } catch (e) {
+    reportFailure(e);
     throw e;
   } finally {
-    // The budget hold is settled with what was really used (nothing, if the model was never called).
-    if (hold) await usage.settleTurn(hold, meter, { conversationId: conv._id, messageId: userMsgId, owner: conv.owner });
-    // Every path frees the conversation for the next message, and only this request's own lock.
-    await Conversation.updateOne({ _id: conv._id, busyUntil: locked.busyUntil }, { $set: { busyUntil: null } }).catch(() => {});
+    await finishTurn(conv, locked, turn);
   }
 }
 
@@ -277,7 +368,6 @@ async function adminSetHandover(ticketId, adminId, takeOver) {
 
   const ref = escalation.ticketRef(ticket._id);
   // 'creating' is left alone: a ticket is being raised for it right now.
-  const from = takeOver ? { $in: ['none', 'offered', 'ticket_open'] } : 'human_active';
   const set = takeOver
     ? { 'handoff.state': 'human_active', 'handoff.by': adminId, 'handoff.at': new Date() }
     : { 'handoff.state': closed ? 'none' : 'ticket_open', 'handoff.by': null, 'handoff.at': new Date() };
@@ -287,17 +377,40 @@ async function adminSetHandover(ticketId, adminId, takeOver) {
 
   const out = [];
   for (const c of convs) {
-    // Handing back: copy the team's last replies in first, so the person sees everything they wrote.
-    if (!takeOver) await teamReplies.syncConversation(c);
-    const done = await Conversation.findOneAndUpdate(
-      { _id: c._id, 'handoff.state': from },
-      { $set: { ...set, ...(takeOver && !c.ticketId ? { ticketId: ticket._id } : {}), lastMessageAt: new Date() }, $inc: { messageCount: 1 } },
-      { new: true },
-    ).lean();
-    if (done) await Message.create({ conversationId: c._id, owner: c.owner, role: 'assistant', kind: 'notice', text });
-    out.push({ id: c._id, state: (done || c).handoff?.state || 'none', changed: Boolean(done) });
+    out.push(takeOver ? await takeOverOne(c, ticket, set, text) : await handBackOne(c, set, text));
+  }
+  const incomplete = out.filter((x) => x.incomplete).length;
+  if (incomplete) {
+    // Some team replies could not be copied into the chat: those chats stay with the team (human_active) and
+    // nothing is lost. Retrying is safe: copies are idempotent and chats already handed back stay handed back.
+    throw Object.assign(new Error('Some of the team\'s replies could not be copied into the chat yet, so it is still with the team. Try handing back again in a moment.'), {
+      status: 503, code: 'HANDBACK_INCOMPLETE', conversations: out, retryable: true,
+    });
   }
   return { ticketId: ticket._id, conversations: out, changed: out.filter((x) => x.changed).length };
 }
 
-module.exports = { status, list, create, get, send, escalate, adminForTicket, adminSetHandover, AUDIENCE, DISCLOSURE, SUGGESTIONS };
+async function takeOverOne(c, ticket, set, text) {
+  const done = await Conversation.findOneAndUpdate(
+    { _id: c._id, 'handoff.state': { $in: ['none', 'offered', 'ticket_open'] } },
+    { $set: { ...set, ...(!c.ticketId ? { ticketId: ticket._id } : {}), lastMessageAt: new Date() }, $inc: { messageCount: 1 } },
+    { new: true },
+  ).lean();
+  if (done) await Message.create({ conversationId: c._id, owner: c.owner, role: 'assistant', kind: 'notice', text });
+  return { id: c._id, state: (done || c).handoff?.state || 'none', changed: Boolean(done) };
+}
+
+/** Hand back one chat, only once every team reply is in it (team-replies.handBack). */
+async function handBackOne(c, set, text) {
+  if (c.handoff?.state !== 'human_active') return { id: c._id, state: c.handoff?.state || 'none', changed: false };
+  const back = await teamReplies.handBack(c, set, { $inc: { messageCount: 1 }, $max: { lastMessageAt: new Date() } });
+  if (!back.complete) return { id: c._id, state: 'human_active', changed: false, incomplete: true };
+  if (back.changed) await Message.create({ conversationId: c._id, owner: c.owner, role: 'assistant', kind: 'notice', text });
+  const now = back.changed ? back.conversation : await Conversation.findById(c._id).select('handoff').lean();
+  return { id: c._id, state: now?.handoff?.state || 'none', changed: back.changed };
+}
+
+module.exports = {
+  status, list, create, get, send, escalate, adminForTicket, adminSetHandover, messagePage, decodeCursor, cursorOf,
+  AUDIENCE, DISCLOSURE, SUGGESTIONS, PAGE, HISTORY_LIMIT,
+};

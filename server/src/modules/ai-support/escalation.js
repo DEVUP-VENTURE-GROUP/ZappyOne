@@ -20,6 +20,8 @@ const { redact } = require('./redact');
 const { CATEGORIES } = require('./prompt');
 
 const CLOSED = ['resolved', 'closed'];
+// What escalation reads of a ticket: never its message list, which grows without bound.
+const TICKET_FIELDS = '_id raisedBy subject category priority status';
 const REUSE_WINDOW_MS = 24 * 3600 * 1000;
 const WHO = { user: 'Customer', worker: 'Pro', shop: 'Partner', event_partner: 'Event partner' };
 const ticketRef = (id) => `#${String(id).slice(-8)}`;
@@ -40,10 +42,11 @@ async function transcript(conv, { note, summary }) {
   return body;
 }
 
+/** Append the person's words to the ticket in one write (no read of its messages); a ticket waiting on them is back in progress. */
 async function addToTicket(ticket, ctx, text) {
-  ticket.messages.push({ from: ctx.role, fromId: ctx.sub, text: text.slice(0, 2000) });
-  if (ticket.status === 'waiting_user') ticket.status = 'in_progress';
-  await ticket.save();
+  await SupportTicket.updateOne({ _id: ticket._id }, { $push: { messages: { from: ctx.role, fromId: ctx.sub, text: text.slice(0, 2000), at: new Date() } } });
+  const moved = await SupportTicket.updateOne({ _id: ticket._id, status: 'waiting_user' }, { $set: { status: 'in_progress' } });
+  if (moved.modifiedCount) ticket.status = 'in_progress';
   require('../engagement/support-notify').toAdmin(ticket, text);
 }
 
@@ -70,7 +73,8 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
 
   // Already handed over and still open: add to it.
   if (conv.ticketId) {
-    const open = await SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } });
+    const open = await SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } })
+      .select(TICKET_FIELDS).lean();
     if (open) {
       if (cleanNote) await addToTicket(open, ctx, cleanNote);
       const message = await saveTicketMessage(conv, ctx, open, true);
@@ -95,7 +99,7 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
     let ticket = await SupportTicket.findOne({
       'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, source: 'ai_assistant', category: cat,
       status: { $nin: CLOSED }, createdAt: { $gte: new Date(Date.now() - REUSE_WINDOW_MS) },
-    }).sort({ createdAt: -1 });
+    }).sort({ createdAt: -1 }).select(TICKET_FIELDS).lean();
     const reused = Boolean(ticket);
     if (ticket) {
       await addToTicket(ticket, ctx, description);
@@ -132,7 +136,8 @@ async function forwardToTicket(ctx, conv, text) {
 /** The conversation's ticket, if it is still open and raised by this person; otherwise null. Never a closed one. */
 function openTicketOf(ctx, conv) {
   if (!conv.ticketId) return null;
-  return SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } });
+  return SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } })
+    .select(TICKET_FIELDS).lean();
 }
 
-module.exports = { escalate, forwardToTicket, openTicketOf, ticketRef, transcript, CLOSED };
+module.exports = { escalate, forwardToTicket, openTicketOf, ticketRef, transcript, CLOSED, TICKET_FIELDS };

@@ -99,6 +99,9 @@ const schema = Joi.object({
   AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
   AI_SUPPORT_DAILY_LIMIT:    Joi.number().min(1).default(150),                       // model turns per account per day (India date)
   AI_SUPPORT_PER_MINUTE:     Joi.number().min(1).default(12),                        // model turns per account per minute
+  // Outbound provider requests in ONE turn (tool round trips, fallback models, the retry without JSON mode). 0 = no cap
+  // beyond the turn's own (3 model calls x models x 2). The live smoke test sets 1: exactly one provider request.
+  AI_SUPPORT_MAX_ATTEMPTS_PER_TURN: Joi.number().integer().min(0).max(50).default(0),
   // Platform-wide daily budget for the assistant, all accounts together, per UTC day (ai-support/budget.js).
   // 0 switches a limit off; with BOTH off the assistant refuses to answer in production (no budget, no AI).
   AI_SUPPORT_GLOBAL_DAILY_TOKENS: Joi.number().integer().min(0).default(2_000_000),
@@ -227,6 +230,7 @@ module.exports = {
     maxTokens:    env.AI_SUPPORT_MAX_TOKENS,
     dailyLimit:   env.AI_SUPPORT_DAILY_LIMIT,
     perMinute:    env.AI_SUPPORT_PER_MINUTE,
+    maxAttemptsPerTurn: env.AI_SUPPORT_MAX_ATTEMPTS_PER_TURN,
     budget: {
       dailyTokens: env.AI_SUPPORT_GLOBAL_DAILY_TOKENS,
       dailyCost:   env.AI_SUPPORT_GLOBAL_DAILY_COST,

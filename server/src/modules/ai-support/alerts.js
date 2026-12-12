@@ -51,35 +51,68 @@ function turnFailed(code) {
   });
 }
 
-/** After a budget step: warn once a day passes warnPct, alert once it is used up. */
-function budgetShare(day, share, warnPct) {
-  if (share === null || share === undefined) return null;
-  if (share >= 1) return budgetExhausted(day);
-  if (share * 100 >= warnPct) {
+/**
+ * Settled and held shares of the day's tightest limit, from budget totals ({ usedTokens, heldTokens, ... }).
+ * A bare number is taken as an already-settled share (older callers and tests).
+ */
+function shares(totals) {
+  if (totals === null || totals === undefined) return null;
+  if (typeof totals === 'number') return { settled: totals, held: 0 };
+  const budget = require('./budget');
+  const all = budget.share(totals);
+  if (all === null) return null;
+  const settled = budget.settledShare(totals);
+  return { settled, held: Math.max(0, all - settled) };
+}
+const pctOf = (x) => Math.floor(x * 100 + 1e-9); // + epsilon: 0.95 - 0.85 is 0.0999… in floating point
+
+/**
+ * After a budget step: warn once a day's SETTLED spend passes warnPct, alert once settled spend uses it up.
+ * Holds of requests in flight are reported next to it, never counted as spent: they come back as they settle.
+ */
+function budgetShare(day, totals, warnPct) {
+  const s = shares(totals);
+  if (!s) return null;
+  if (s.settled >= 1) return budgetExhausted(day, null, totals);
+  if (s.settled * 100 >= warnPct) {
     return raise(`ai-support:budget-warn:${day}`, {
-      title: `AI assistant: ${Math.floor(share * 100)}% of today's budget used`,
-      body: `The platform-wide daily AI budget (UTC ${day}) has passed ${warnPct}%. At 100% the assistant stops answering until 00:00 UTC; tickets keep working.`,
-      data: { day, percent: Math.floor(share * 100) },
+      title: `AI assistant: ${pctOf(s.settled)}% of today's budget spent`,
+      body: `The platform-wide daily AI budget (UTC ${day}) has passed ${warnPct}% in settled spend${s.held ? `; another ${pctOf(s.held)}% is held by requests in flight and is released as they finish` : ''}. When settled spend reaches 100% the assistant stops answering until 00:00 UTC; tickets keep working.`,
+      data: { day, percent: pctOf(s.settled), settledPercent: pctOf(s.settled), heldPercent: pctOf(s.held) },
     });
   }
   return null;
 }
 
-function budgetExhausted(day, limit = null) {
+/** Settled spend leaves no room for another request today (not merely held by requests in flight). */
+function budgetExhausted(day, limit = null, totals = null) {
+  const s = shares(totals);
   return raise(`ai-support:budget-exhausted:${day}`, {
     title: 'AI assistant: today\'s budget is used up',
-    body: `The platform-wide daily AI budget (UTC ${day}) is reached. The assistant is not answering until 00:00 UTC; people can still raise tickets. Raise AI_SUPPORT_GLOBAL_DAILY_TOKENS or AI_SUPPORT_GLOBAL_DAILY_COST only with approval.`,
-    data: { day, limit }, urgent: true,
+    body: `The platform-wide daily AI budget (UTC ${day}) is spent: settled spend leaves no room for another request. The assistant is not answering until 00:00 UTC; people can still raise tickets. Raise AI_SUPPORT_GLOBAL_DAILY_TOKENS or AI_SUPPORT_GLOBAL_DAILY_COST only with approval.`,
+    data: { day, limit, ...(s ? { settledPercent: pctOf(s.settled), heldPercent: pctOf(s.held) } : {}) }, urgent: true,
+  });
+}
+
+/** Requests were refused because in-flight requests hold the rest of today's budget. Temporary: not "used up". */
+function budgetBusy(day, totals = null) {
+  const s = shares(totals);
+  return raise(`ai-support:budget-busy:${day}`, {
+    title: 'AI assistant: requests refused while the rest of today\'s budget is held',
+    body: `Some questions (UTC ${day}) were refused because requests in flight hold what is left of the daily AI budget. This is temporary: the holds are released as those requests finish, and the assistant answers again. It is not used up${s ? ` (settled ${pctOf(s.settled)}%, held ${pctOf(s.held)}%)` : ''}.`,
+    data: { day, ...(s ? { settledPercent: pctOf(s.settled), heldPercent: pctOf(s.held) } : {}) }, urgent: false,
   });
 }
 
 /** Limits or accounting could not be enforced or recorded: redis, settle, usage_record, limiter. */
 function accountingFailure(what, reason = null) {
   return raise(`ai-support:accounting:${what}`, {
-    title: `AI assistant: ${{ redis: 'budget unavailable (Redis)', settle: 'budget could not be settled', usage_record: 'usage could not be recorded', limiter: 'per-account limits unavailable (Redis)' }[what] || what}`,
-    body: what === 'settle' || what === 'usage_record'
-      ? 'Answers continue. An unsettled hold is charged at its full estimate when it expires, so the budget is over-counted, never under-counted.'
-      : 'The assistant is not answering (it fails closed). People can still raise tickets.',
+    title: `AI assistant: ${{ redis: 'budget unavailable (Redis)', settle: 'budget could not be settled', usage_record: 'usage could not be recorded', limiter: 'per-account limits unavailable (Redis)', limiter_release: 'an unused per-account turn could not be given back' }[what] || what}`,
+    body: {
+      settle: 'Answers continue. An unsettled hold is charged at its full estimate when it expires, so the budget is over-counted, never under-counted.',
+      usage_record: 'Answers continue. Usage rows for some requests were not saved; the budget itself was settled.',
+      limiter_release: 'Answers continue. A refused message still counts against that person\'s per-account limit (over-counted, never under-counted); a retry of the same message reuses it.',
+    }[what] || 'The assistant is not answering (it fails closed). People can still raise tickets.',
     data: { what, reason: reason ? String(reason).slice(0, 80) : null }, urgent: what === 'redis' || what === 'limiter',
   });
 }
@@ -128,4 +161,4 @@ function startupCheck() {
 /** For tests: forget throttles and the failure window. */
 function reset() { last.clear(); failures.length = 0; }
 
-module.exports = { raise, breakerOpen, turnFailed, budgetShare, budgetExhausted, accountingFailure, budgetMisconfigured, startupCheck, reset, THROTTLE_MS };
+module.exports = { raise, breakerOpen, turnFailed, budgetShare, budgetExhausted, budgetBusy, accountingFailure, budgetMisconfigured, startupCheck, reset, THROTTLE_MS };

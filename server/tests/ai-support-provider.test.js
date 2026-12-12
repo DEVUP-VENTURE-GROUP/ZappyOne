@@ -123,7 +123,7 @@ describe('usage accounting (onAttempt): one report per attempt, counts only', ()
     fetchSequence(status(429), withUsage('answer', 'model-b-2026', { prompt_tokens: 812, completion_tokens: 40, total_tokens: 852, cost: 0.0004 }));
     const seen = [];
     const out = await completeWithFallback({ models: ['model-a', 'model-b'], messages: [], onAttempt: (a) => seen.push(a) });
-    expect(out.usage).toEqual({ promptTokens: 812, completionTokens: 40, providerCost: 0.0004 });
+    expect(out.usage).toEqual({ promptTokens: 812, completionTokens: 40, totalTokens: 852, providerCost: 0.0004 });
     expect(seen).toHaveLength(2);
     expect(seen[0]).toMatchObject({ provider: 'openrouter', model: 'model-a', outcome: 'RATE_LIMITED', status: 429, sent: true, usage: null });
     expect(seen[1]).toMatchObject({ model: 'model-b', responseModel: 'model-b-2026', outcome: 'ok', status: 200, usage: { promptTokens: 812, completionTokens: 40 } });
@@ -138,7 +138,7 @@ describe('usage accounting (onAttempt): one report per attempt, counts only', ()
     await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
     await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
     await completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => seen.push(a) });
-    expect(seen.map((a) => a.usage)).toEqual([null, null, { promptTokens: null, completionTokens: 7 }]);
+    expect(seen.map((a) => a.usage)).toEqual([null, null, { promptTokens: null, completionTokens: 7, totalTokens: null }]);
   });
 
   test('timeouts, empty answers and a resting breaker are reported; resting means nothing was sent', async () => {
@@ -147,7 +147,7 @@ describe('usage accounting (onAttempt): one report per attempt, counts only', ()
     const seen = [];
     await expect(completeWithFallback({ models: ['m1', 'm2'], messages: [], onAttempt: (a) => seen.push(a) })).rejects.toBeTruthy();
     expect(seen.map((a) => [a.outcome, a.sent])).toEqual([['TIMEOUT', true], ['EMPTY', true]]);
-    expect(seen[1].usage).toEqual({ promptTokens: 100, completionTokens: 0 });
+    expect(seen[1].usage).toEqual({ promptTokens: 100, completionTokens: 0, totalTokens: null });
     for (let i = 0; i < 5; i += 1) { fetchSequence(status(503)); await completeWithFallback({ models: ['m'], messages: [] }).catch(() => {}); }
     const resting = [];
     await expect(completeWithFallback({ models: ['m'], messages: [], onAttempt: (a) => resting.push(a) })).rejects.toMatchObject({ code: 'UNAVAILABLE' });

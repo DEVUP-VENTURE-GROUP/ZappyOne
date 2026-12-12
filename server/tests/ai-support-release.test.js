@@ -267,7 +267,7 @@ describe('the platform-wide daily budget, through the app', () => {
   });
 
   test('budget used up: 429 AI_BUDGET_EXHAUSTED, no model call, nothing saved, an urgent alert, and a ticket still works', async () => {
-    config.aiSupport.budget.dailyTokens = 5000; // less than one turn's hold (3 x 3000)
+    config.aiSupport.budget.dailyTokens = 2000; // less than one request's hold (AI_SUPPORT_BUDGET_CALL_TOKENS 3000)
     const c = await customer(); const h = auth(c._id);
     const id = await startChat(h);
     model();

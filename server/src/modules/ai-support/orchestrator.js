@@ -45,8 +45,11 @@ const reply = (kind, text, extra = {}) => ({
  * @param ticketRef '#ab12cd34' when a ticket is already open for this conversation
  * @param meter    optional array: every model request this turn makes (or tries) is pushed onto it,
  *                 with its tokens and outcome, for usage accounting and the budget (usage.js)
+ * @param gate     optional budget.attemptGate: awaited before EVERY outbound HTTP request (fallbacks
+ *                 included); when it refuses, nothing is sent and the turn ends with an 'unavailable'
+ *                 reply carrying `refusal` (the budget or attempt-cap error), never a provider failure
  */
-async function answerTurn({ ctx, text, history = [], ticketRef = null, audience, meter = null }) {
+async function answerTurn({ ctx, text, history = [], ticketRef = null, audience, meter = null, gate = null }) {
   const started = Date.now();
   const log = { role: ctx.role, calls: 0, tools: [], denied: 0, outcome: null };
   const done = (r) => {
@@ -91,9 +94,14 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience,
         models: config.aiSupport.models, messages, json: true, deadline,
         maxTokens: config.aiSupport.maxTokens, temperature: 0.2, title: 'ZappyOne Assistant', breakerKey: BREAKER_KEY,
         onAttempt: meter ? (a) => meter.push(a) : null,
+        beforeAttempt: gate ? gate.beforeAttempt : null,
       });
     } catch (e) {
       log.error = e.code || 'UNKNOWN';
+      if (gate?.refusal && e === gate.refusal) {
+        // Refused before sending (budget or attempt cap): not a provider failure, so no failure alert and no breaker.
+        return done(reply('unavailable', e.message, { retryable: e.code === 'AI_BUDGET_BUSY' || e.code === 'AI_BUDGET_UNAVAILABLE', model, refusal: e }));
+      }
       alerts.turnFailed(log.error);
       if (breaker.stateOf(BREAKER_KEY).openUntil > Date.now()) alerts.breakerOpen(BREAKER_KEY);
       return done(reply('unavailable', UNAVAILABLE_TEXT, { retryable: true, model }));

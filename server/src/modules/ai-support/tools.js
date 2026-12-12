@@ -55,23 +55,57 @@ function bookingView(row, role) {
   };
 }
 
-async function ownedBookings(ctx, { reference = null, bucket = null, limit = 5 } = {}) {
+const PER_SOURCE = 20;
+
+/** The signed-in account's most recent bookings across the engines its role owns, newest first. */
+async function ownedBookings(ctx, { bucket = null, limit = 5 } = {}) {
   const scope = OWNERSHIP[ctx.role];
   if (!scope || !mongoose.isValidObjectId(ctx.sub)) return [];
   const me = new mongoose.Types.ObjectId(ctx.sub);
   const { bucketFor } = require('../admin-portal/bookings.source');
-  const ref = reference ? String(reference).trim().toUpperCase() : null;
 
   const rows = await Promise.all(Object.entries(scope).map(async ([source, field]) => {
-    const filter = { [field]: me };
-    const docs = await MODELS[source]().find(filter).sort({ createdAt: -1 }).limit(ref ? 200 : 20).lean();
+    const docs = await MODELS[source]().find({ [field]: me }).sort({ createdAt: -1 }).limit(PER_SOURCE).lean();
     return docs.map(NORMALISERS[source]);
   }));
   let all = rows.flat();
-  if (ref) all = all.filter((r) => String(r.reference || '').toUpperCase() === ref);
   if (bucket) all = all.filter((r) => bucketFor(r.status) === bucket);
   all.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   return all.slice(0, limit);
+}
+
+// Orders and event bookings have no stored reference: the app shows the id's last six characters (bookings.source).
+const ID_TAIL = /^(ORD|EVT)-([0-9A-F]{6})$/;
+const ID_TAIL_SOURCE = { ORD: 'order', EVT: 'event' };
+
+/**
+ * The database filter for one engine: the owner AND the reference, so another account's booking is never
+ * read, not even to be thrown away. null when the reference cannot belong to this engine.
+ */
+function referenceFilter(source, field, me, ref) {
+  if (source === 'order' || source === 'event') {
+    const tail = ID_TAIL.exec(ref);
+    if (!tail || ID_TAIL_SOURCE[tail[1]] !== source) return null;
+    // An ObjectId's hex is 24 characters; the shown tail is the last 6, upper-cased.
+    return { [field]: me, $expr: { $eq: [{ $substrCP: [{ $toString: '$_id' }, 18, 6] }, tail[2].toLowerCase()] } };
+  }
+  return { [field]: me, reference: ref }; // stored upper-case (ZR…, ZH…, ZP…), unique per engine
+}
+
+/** One of the signed-in account's own bookings by the reference shown in the app, or null. */
+async function bookingByReference(ctx, reference) {
+  const scope = OWNERSHIP[ctx.role];
+  if (!scope || !mongoose.isValidObjectId(ctx.sub)) return null;
+  const me = new mongoose.Types.ObjectId(ctx.sub);
+  const ref = String(reference).trim().toUpperCase();
+  const found = await Promise.all(Object.entries(scope).map(async ([source, field]) => {
+    const filter = referenceFilter(source, field, me, ref);
+    if (!filter) return [];
+    const docs = await MODELS[source]().find(filter).sort({ createdAt: -1 }).limit(1).lean();
+    return docs.map(NORMALISERS[source]);
+  }));
+  const rows = found.flat().sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  return rows[0] || null;
 }
 
 const ALL = ['user', 'worker', 'shop', 'event_partner'];
@@ -93,7 +127,7 @@ const TOOLS = {
     description: 'One of the signed-in person\'s own bookings or jobs by the reference shown in the app (for example RPR-7K2M9Q or ORD-1A2B3C). Returns found:false if it is not theirs.',
     args: Joi.object({ reference: Joi.string().trim().min(4).max(40).pattern(/^[A-Za-z0-9-]+$/).required() }),
     async run(ctx, { reference }) {
-      const [row] = await ownedBookings(ctx, { reference, limit: 1 });
+      const row = await bookingByReference(ctx, reference);
       return row ? { found: true, booking: bookingView(row, ctx.role) } : { found: false };
     },
   },
@@ -168,4 +202,4 @@ async function runTool(ctx, name, rawArgs) {
   }
 }
 
-module.exports = { TOOLS, OWNERSHIP, toolsFor, runTool, ownedBookings };
+module.exports = { TOOLS, OWNERSHIP, toolsFor, runTool, ownedBookings, bookingByReference, referenceFilter };

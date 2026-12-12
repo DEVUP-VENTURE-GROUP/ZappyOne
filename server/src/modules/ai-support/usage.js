@@ -3,15 +3,23 @@
  * what the daily budget is charged, and the daily / monthly totals for admin.
  *
  * What a request is charged (chargeOf):
- *   ok, EMPTY  the tokens the provider reported; if it reported none, the per-call
- *              estimate (AI_SUPPORT_BUDGET_CALL_TOKENS), marked estimated
+ *   ok, EMPTY  the tokens the provider reported (tokensOf below):
+ *                both counts reported          their sum, exact
+ *                the provider's total reported the total, exact; a missing side is the
+ *                                              total minus the side that is known
+ *                only one side reported        the missing side ESTIMATED, never 0: a missing
+ *                                              completion at AI_SUPPORT_MAX_TOKENS (the most the
+ *                                              request allowed), a missing prompt at the per-call
+ *                                              estimate (AI_SUPPORT_BUDGET_CALL_TOKENS); marked estimated
+ *              if it reported none, the per-call estimate (AI_SUPPORT_BUDGET_CALL_TOKENS), marked estimated
  *   TIMEOUT    the per-call estimate: the provider may have generated, and billed,
  *              an answer that arrived too late
  *   anything else (RESTING, RATE_LIMITED, UNAVAILABLE, REJECTED, UPSTREAM)
  *              nothing: refused or failed before an answer was generated. This is
  *              an assumption about the provider's billing (docs/ai-support-assistant.md).
- * Cost is the configured price times those tokens (pricing.js); estimated tokens
- * are priced at the model's dearer rate. No price: no cost (null).
+ * Cost is the configured price times those tokens (pricing.js); estimated tokens,
+ * and a total whose input/output split is unknown, are priced at the model's dearer
+ * rate (and marked estimated). No price: no cost (null).
  */
 const logger = require('../../core/logger');
 const config = require('../../config');
@@ -21,22 +29,55 @@ const alerts = require('./alerts');
 
 const BILLED_WITHOUT_USAGE = new Set(['ok', 'EMPTY', 'TIMEOUT']);
 
+const known = (v) => Number.isFinite(v) && v >= 0;
+
+/**
+ * The tokens one answered request used, from what the provider reported: { prompt, completion, total, exact }
+ * (prompt/completion null when only the total is known), or null when it reported no count at all.
+ */
+function tokensOf(usage) {
+  if (!usage) return null;
+  const p = known(usage.promptTokens) ? usage.promptTokens : null;
+  const c = known(usage.completionTokens) ? usage.completionTokens : null;
+  const t = known(usage.totalTokens) ? usage.totalTokens : null;
+  if (p !== null && c !== null) return { prompt: p, completion: c, total: p + c, exact: true };
+  if (t !== null) {
+    if (p !== null) return { prompt: p, completion: Math.max(0, t - p), total: Math.max(t, p), exact: true };
+    if (c !== null) return { prompt: Math.max(0, t - c), completion: c, total: Math.max(t, c), exact: true };
+    return { prompt: null, completion: null, total: t, exact: true };
+  }
+  if (p !== null) {
+    const completion = config.aiSupport?.maxTokens || budget.limits().callTokens;
+    return { prompt: p, completion, total: p + completion, exact: false };
+  }
+  if (c !== null) {
+    const prompt = budget.limits().callTokens;
+    return { prompt, completion: c, total: prompt + c, exact: false };
+  }
+  return null;
+}
+
+/** Cost at the model's dearer rate, for tokens whose input/output split is not known. */
+const dearCost = (model, tokens) => {
+  const price = pricing.priceOf(model);
+  return price ? Math.ceil(tokens * Math.max(price.input, price.output) * 1000) : null;
+};
+
 function chargeOne(a) {
   const callTokens = budget.limits().callTokens;
-  const reported = a.usage && (a.usage.promptTokens !== null || a.usage.completionTokens !== null);
-  if (reported && (a.outcome === 'ok' || a.outcome === 'EMPTY')) {
-    const p = a.usage.promptTokens || 0; const c = a.usage.completionTokens || 0;
-    return { chargedTokens: p + c, costNano: pricing.costNano(a.model, p, c), estimated: false, usageReported: true };
-  }
-  if (a.sent !== false && BILLED_WITHOUT_USAGE.has(a.outcome)) {
-    const price = pricing.priceOf(a.model);
+  const t = tokensOf(a.usage);
+  if (t && (a.outcome === 'ok' || a.outcome === 'EMPTY')) {
+    const split = t.prompt !== null && t.completion !== null;
     return {
-      chargedTokens: callTokens,
-      costNano: price ? Math.ceil(callTokens * Math.max(price.input, price.output) * 1000) : null,
-      estimated: true, usageReported: Boolean(reported),
+      chargedTokens: t.total,
+      costNano: split ? pricing.costNano(a.model, t.prompt, t.completion) : dearCost(a.model, t.total),
+      estimated: !t.exact || !split, usageReported: true,
     };
   }
-  return { chargedTokens: 0, costNano: price0(a), estimated: false, usageReported: Boolean(reported) };
+  if (a.sent !== false && BILLED_WITHOUT_USAGE.has(a.outcome)) {
+    return { chargedTokens: callTokens, costNano: dearCost(a.model, callTokens), estimated: true, usageReported: Boolean(t) };
+  }
+  return { chargedTokens: 0, costNano: price0(a), estimated: false, usageReported: Boolean(t) };
 }
 const price0 = (a) => (pricing.priceOf(a.model) ? 0 : null);
 
@@ -60,7 +101,7 @@ async function settleTurn(hold, attempts, { conversationId = null, messageId = n
   if (hold) {
     try {
       const s = await budget.settle(hold, { tokens: charge.tokens, nano: charge.nano });
-      alerts.budgetShare(s.day, s.share, budget.limits().warnPct);
+      alerts.budgetShare(s.day, s.totals, budget.limits().warnPct);
     } catch (e) {
       logger.warn({ code: e.code, reason: e.reason }, '[ai-support] budget settle failed; the hold will be charged at its estimate');
       alerts.accountingFailure('settle', e.reason || e.code);
@@ -75,6 +116,7 @@ async function settleTurn(hold, attempts, { conversationId = null, messageId = n
       outcome: String(r.attempt.outcome || 'unknown').slice(0, 30), status: Number.isFinite(r.attempt.status) ? r.attempt.status : null,
       sent: r.attempt.sent !== false,
       promptTokens: r.attempt.usage?.promptTokens ?? null, completionTokens: r.attempt.usage?.completionTokens ?? null,
+      totalTokens: r.attempt.usage?.totalTokens ?? null,
       usageReported: r.usageReported, chargedTokens: r.chargedTokens, costNano: r.costNano, estimated: r.estimated,
       currency: r.costNano === null ? null : pricing.currency(),
       providerCost: Number.isFinite(r.attempt.usage?.providerCost) ? r.attempt.usage.providerCost : null,
@@ -131,12 +173,14 @@ async function summary({ days = 31, now = Date.now() } = {}) {
   let today = null; let todayError = null;
   try { today = await budget.status(budget.utcDay(now)); } catch (e) { todayError = e.code || 'unavailable'; }
   if (today) {
-    const { usedNano, heldNano, ...rest } = today;
-    today = { ...rest, usedCost: pricing.toMoney(usedNano), heldCost: pricing.toMoney(heldNano) };
+    const { usedNano, heldNano, remainingNano, ...rest } = today;
+    today = { ...rest, usedCost: pricing.toMoney(usedNano), heldCost: pricing.toMoney(heldNano), remainingCost: remainingNano === null ? null : pricing.toMoney(remainingNano) };
   }
   const priced = pricing.load();
   return {
+    // Estimates (cost) are in the configured currency; the provider's own figure (providerCost) is in USD, unconverted.
     currency: pricing.currency(),
+    providerCostCurrency: 'USD',
     pricing: { models: config.aiSupport.models || [], priced: (config.aiSupport.models || []).filter((m) => pricing.priceOf(m)), error: priced.error },
     budget: { configured: budget.configured(), today, error: todayError },
     days: daily.map((d) => money({ day: d._id, ...d, _id: undefined })),
@@ -144,4 +188,4 @@ async function summary({ days = 31, now = Date.now() } = {}) {
   };
 }
 
-module.exports = { chargeOf, settleTurn, summary };
+module.exports = { chargeOf, tokensOf, settleTurn, summary, PROVIDER_COST_CURRENCY: 'USD' };
