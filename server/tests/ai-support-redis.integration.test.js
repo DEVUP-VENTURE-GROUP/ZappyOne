@@ -38,6 +38,13 @@ const maybe = BIN ? describe : describe.skip;
 
 jest.setTimeout(120000);
 
+// The per-minute counters are keyed by epoch minute. A test that started in the last seconds of a minute could
+// send in one minute and read the key of the next (and its cap could reset in between): start clear of the edge.
+const clearOfMinuteEdge = async () => {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < 15_000) await new Promise((r) => { setTimeout(r, left + 50); });
+};
+
 const freePort = () => new Promise((resolve, reject) => {
   const srv = net.createServer();
   srv.listen(0, '127.0.0.1', () => { const { port } = srv.address(); srv.close(() => resolve(port)); });
@@ -90,6 +97,7 @@ maybe('AI limiter on a real, isolated, local Redis', () => {
     await stopMongo();
   });
   beforeEach(async () => {
+    await clearOfMinuteEdge();
     provider.completeWithFallback.mockReset();
     provider.completeWithFallback.mockResolvedValue({ text: JSON.stringify({ type: 'answer', message: 'ok' }), model: 'mock-model' });
     Object.assign(config.aiSupport, limits, { enabled: true });

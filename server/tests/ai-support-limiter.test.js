@@ -20,6 +20,13 @@ let connected = true;
 limiter.deps.isReady = () => connected;
 
 jest.setTimeout(120000);
+
+// The per-minute counters are keyed by epoch minute. A test that started in the last seconds of a minute could
+// send in one minute and read the key of the next (and its cap could reset in between): start clear of the edge.
+const clearOfMinuteEdge = async () => {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < 15_000) await new Promise((r) => { setTimeout(r, left + 50); });
+};
 let app; let User; let Conversation; let Message; let SupportTicket;
 let n = 0;
 const limits = { ...config.aiSupport };
@@ -35,6 +42,7 @@ beforeAll(async () => {
 });
 afterAll(stopMongo);
 beforeEach(async () => {
+  await clearOfMinuteEdge();
   jest.restoreAllMocks();
   provider.completeWithFallback.mockReset();
   provider.completeWithFallback.mockResolvedValue({ text: JSON.stringify({ type: 'answer', message: 'ok' }), model: 'mock-model' });
