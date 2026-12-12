@@ -3,6 +3,8 @@ const D = 'doorstep';
 
 const toCode = (brandCode, name) => `${brandCode}-${name}`.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const inr = (rupees) => Math.round(rupees * 100);
+// Shown above the job list; the type (home size, vehicle) is already picked by then, so it asks for the job.
+const JOBS_HEADING = 'What do you need?';
 
 const WASH_QA = [
   { code: 'before_after_photos', label: 'Before and after photos taken', required: true },
@@ -13,7 +15,7 @@ const WASH_QA = [
 function packageVertical({ vertical, prefix, label, types, packages, skill = { name: 'Washer', description: 'Trained in waterless, foam and polish washes' }, qa = WASH_QA, group = 'washes', qaCode = 'wash', modes = [D] }) {
   const BRANDS = types.map((t, i) => ({ code: `${prefix}_${t.code}`, name: t.name, sortOrder: i + 1 }));
   const CATEGORY = `${prefix}_${group}`;
-  const PROBLEM_CATEGORIES = [{ code: CATEGORY, name: `Choose your ${label.toLowerCase()}`, icon: 'sparkles', displayOrder: 1 }];
+  const PROBLEM_CATEGORIES = [{ code: CATEGORY, name: JOBS_HEADING, icon: 'sparkles', displayOrder: 1 }];
   const PROBLEMS = packages.map((p, i) => ({
     code: `${prefix}_${p.code}_req`, name: p.name, categoryCode: CATEGORY,
     candidateRepairCodes: [`${prefix}_${p.code}`], isPopular: true, displayOrder: i + 1,
@@ -63,4 +65,4 @@ const CAR = packageVertical({
   ],
 });
 
-module.exports = { BIKE, CAR, toCode, packageVertical };
+module.exports = { BIKE, CAR, toCode, JOBS_HEADING, packageVertical };

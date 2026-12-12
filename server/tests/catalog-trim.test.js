@@ -28,14 +28,17 @@ beforeEach(async () => {
     { code: 'electrical', name: 'Electrician', domainCode: 'home_services', status: 'live', isActive: false },
     { code: 'plumbing', name: 'Plumber', domainCode: 'home_services', status: 'live', isActive: false, isArchived: true },
   ]);
+  await ServiceLine.create({ code: 'fa_elder_checkin', name: 'Elder check-in', domainCode: 'family_assist', status: 'live' });
+  await ServiceDomain.create({ code: 'family_assist', name: 'Family' });
+  await ProviderEnrolment.create({ providerKind: 'shop', shopId: new mongoose.Types.ObjectId(), domainCode: 'family_assist', lineCode: 'fa_elder_checkin', status: 'approved' });
   await ProviderEnrolment.create({ providerKind: 'shop', shopId: new mongoose.Types.ObjectId(), domainCode: 'specialist_home', lineCode: 'painting', status: 'approved' });
 });
 
 test('a preview changes nothing', async () => {
   const r = await trimCatalog();
-  expect(r.hidden.sort()).toEqual(['packers_movers', 'tempo_hire']);
+  expect(r.hidden.sort()).toEqual(['fa_elder_checkin', 'packers_movers', 'tempo_hire']);
   expect(r.kept).toEqual(['painting']);
-  expect(r.domainsHidden).toEqual(['moving']);
+  expect(r.domainsHidden.sort()).toEqual(['family_assist', 'moving']);
   expect(r.shown.sort()).toEqual(['electrical', 'pet_services']);
   expect(await shown('packers_movers')).toBe(true);
   expect(await shown('electrical')).toBe(false);
@@ -54,8 +57,10 @@ test('apply hides only heavy services nobody is approved in, and an emptied cate
   expect(await shown('electrical')).toBe(true);
   expect(await shown('plumbing')).toBe(false);
   expect((await ServiceDomain.findOne({ code: 'pet_services' }).lean()).isActive).toBe(true);
-  expect(await ServiceLine.countDocuments()).toBe(6);
-  expect(await AuditLog.countDocuments({ 'actor.kind': 'system' })).toBe(5);
+  expect(await shown('fa_elder_checkin')).toBe(false);
+  expect((await ServiceDomain.findOne({ code: 'family_assist' }).lean()).isActive).toBe(false);
+  expect(await ServiceLine.countDocuments()).toBe(7);
+  expect(await AuditLog.countDocuments({ 'actor.kind': 'system' })).toBe(7);
 });
 
 test('a second run is a no-op and undo shows everything again', async () => {
