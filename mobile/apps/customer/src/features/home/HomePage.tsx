@@ -52,6 +52,7 @@ import { LocationSheet, type PickedArea } from './LocationSheet';
 import { ProblemChips } from './ProblemChips';
 import { ServiceGrid } from './ServiceGrid';
 import { buildDomains, comingSoonOf, quickRebooks, searchTerms, type HomeDomain, type HomeService } from './homeCatalog';
+import { whenLaunchSettled } from '../launch';
 
 let remembered = false;   // a precise fix is saved on the customer's record once per app session
 
@@ -104,6 +105,9 @@ export function HomePage() {
         return;
       }
       try {
+        // GPS (and its permission prompt) waits for the launch intro to finish; the remembered place above never does.
+        await whenLaunchSettled();
+        if (!mounted.current) return;
         const pos = await getBestPosition();
         // A guess from the network, not a place to send a pro to: ask instead.
         if (tooRough(pos.accuracy)) { if (mounted.current) { setLoc({ primary: 'Set your location', secondary: null, loading: false }); setLocSheet(true); } return; }

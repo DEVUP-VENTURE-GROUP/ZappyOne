@@ -15,6 +15,7 @@ import { radius } from '@zappy/ui/theme/radius';
 import { spacing } from '@zappy/ui/theme/spacing';
 import { GlassSurface, LIQUID_GLASS } from '@zappy/ui/components/Glass';
 import { useUnread } from './useUnread';
+import { HEADER_BRAND_SIZE, LaunchBrandAnchor } from '../launch';
 
 export interface HomeLocation { primary: string; secondary: string | null; loading: boolean; lat?: number; lng?: number }
 
@@ -98,7 +99,8 @@ export function HomeHeader({ loc, isAuthed, onPickLocation, tint = null, eta = n
         </Pressable>
       ) : (
       <View style={styles.flex}>
-        <ZappyWordmark size={28} />
+        {/* The launch intro's logo lands exactly here. */}
+        <LaunchBrandAnchor><ZappyWordmark size={HEADER_BRAND_SIZE} /></LaunchBrandAnchor>
         {/* The area in bold, the city after it on the same line (Asif's top bar). */}
         <Pressable onPress={onPickLocation} accessibilityRole="button" accessibilityLabel={`Service location: ${loc.primary}. Change location`} style={styles.loc}>
           {loc.loading ? <ActivityIndicator size="small" color={zappy[600]} /> : <MapPin size={16} color={accent[500]} strokeWidth={2.4} />}
