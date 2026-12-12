@@ -74,11 +74,14 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience,
     logger.warn({ err: e.name }, '[ai-support] knowledge lookup failed; answering without it');
   }
 
+  const past = historyMessages(history.slice(-10));
   const messages = [
     { role: 'system', content: systemPrompt({ role: ctx.role, passages, ticketRef }) },
-    ...historyMessages(history.slice(-10)),
+    ...past,
     userTurn(text),
   ];
+  // Earlier exchanges may be dropped to fit the budget or a model's context window (budget.js fit); nothing else is.
+  if (gate) gate.trimmable = new Set(past);
   const deadline = started + (config.aiSupport.turnBudgetMs || 18000);
   const toolsUsed = [];
   const seenCalls = new Set();
@@ -108,7 +111,7 @@ async function answerTurn({ ctx, text, history = [], ticketRef = null, audience,
     }
     // An answer always counts: if no attempt reported it (a provider without accounting), it is charged at the estimate.
     if (meter && !meter.slice(seen).some((a) => a.outcome === 'ok')) {
-      meter.push({ provider: out.provider || null, model: out.model || null, responseModel: out.model || null, outcome: 'ok', status: null, sent: true, usage: out.usage || null, latencyMs: null });
+      meter.push({ provider: out.provider || null, model: out.model || null, responseModel: out.model || null, outcome: 'ok', status: null, sent: true, usage: out.usage || null, latencyMs: null, reserved: gate?.last || null });
     }
     model = out.model;
     const parsed = parseReply(out.text);

@@ -32,6 +32,10 @@ const usageSchema = new mongoose.Schema(
     totalTokens: { type: Number, default: null },         // the provider's own total, when it sends one
     usageReported: { type: Boolean, default: false },
     chargedTokens: { type: Number, default: 0 },
+    // What this request held before it was sent (its computed maximum), and anything reported beyond it (an
+    // overrun: charged no further than the hold, counted against the limit separately; budget.js settle).
+    reservedTokens: { type: Number, default: null },
+    overrunTokens: { type: Number, default: 0 },
     costNano: { type: Number, default: null },
     estimated: { type: Boolean, default: false },
     currency: { type: String, default: null },

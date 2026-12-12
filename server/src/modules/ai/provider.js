@@ -131,16 +131,30 @@ function attemptTimeout(deadline, timeoutMs, last) {
   return Math.min(wanted, left);
 }
 
+/** The request as the gate allowed it: its max_tokens and messages, and what it held reported with the attempt. */
+function granted(opts, grant) {
+  if (!grant) return {};
+  const out = {};
+  if (Number.isInteger(grant.maxTokens) && grant.maxTokens > 0) out.maxTokens = grant.maxTokens;
+  if (Array.isArray(grant.messages)) out.messages = grant.messages;
+  if (grant.reserved && typeof opts.onAttempt === 'function') out.onAttempt = (a) => opts.onAttempt({ ...a, reserved: grant.reserved });
+  return out;
+}
+
 /**
  * Try each model in order and return the first answer. A model that rejects
  * `json` (400) is asked once more without it. UNAVAILABLE stops at once: the
  * same key serves every model. `deadline` (epoch ms) caps the whole attempt.
  *
  * `beforeAttempt` (optional, async): awaited before EVERY outbound request,
- * the fallbacks and the retry without json included. If it throws, nothing is
- * sent and its error ends the call unchanged: a caller with a spending limit
- * reserves each request there (ai-support/budget.js attemptGate), so no request
- * leaves without its own reservation. Callers without it behave as before.
+ * the fallbacks and the retry without json included, with the request about to
+ * be sent ({ model, json, messages, maxTokens }). If it throws, nothing is sent
+ * and its error ends the call unchanged. It may return { maxTokens, messages,
+ * reserved }: the request is then sent with THAT max_tokens and those messages
+ * (a spending limit clamps the output and may drop history so the request fits
+ * what it holds; ai-support/budget.js attemptGate), and `reserved` is reported
+ * with the attempt so its charge can be capped at what was held. Callers
+ * without it behave as before.
  */
 async function completeWithFallback({ provider = 'openrouter', models, deadline = null, beforeAttempt = null, ...opts }) {
   const p = getProvider(provider);
@@ -149,9 +163,9 @@ async function completeWithFallback({ provider = 'openrouter', models, deadline 
   for (const model of models) {
     for (const json of opts.json ? [true, false] : [false]) {
       const timeoutMs = attemptTimeout(deadline, opts.timeoutMs, last);
-      if (beforeAttempt) await beforeAttempt({ model, json });
+      const grant = beforeAttempt ? await beforeAttempt({ model, json, messages: opts.messages, maxTokens: opts.maxTokens }) : null;
       try {
-        return await p.complete({ ...opts, model, json, timeoutMs });
+        return await p.complete({ ...opts, ...granted(opts, grant), model, json, timeoutMs });
       } catch (e) {
         last = e instanceof ProviderError ? e : new ProviderError('UPSTREAM', 'The model call failed', { retryable: true });
         if (last.code === 'UNAVAILABLE') throw last;

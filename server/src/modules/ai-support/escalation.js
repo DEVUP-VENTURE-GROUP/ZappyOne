@@ -15,6 +15,8 @@
 const SupportTicket = require('../engagement/support-ticket.model');
 const { openTicket, SLA_HOURS } = require('../engagement/support-ticket.service');
 const Conversation = require('./conversation.model');
+
+const { TEAM_STATES } = Conversation;
 const Message = require('./message.model');
 const { redact } = require('./redact');
 const { CATEGORIES } = require('./prompt');
@@ -42,12 +44,34 @@ async function transcript(conv, { note, summary }) {
   return body;
 }
 
-/** Append the person's words to the ticket in one write (no read of its messages); a ticket waiting on them is back in progress. */
-async function addToTicket(ticket, ctx, text) {
-  await SupportTicket.updateOne({ _id: ticket._id }, { $push: { messages: { from: ctx.role, fromId: ctx.sub, text: text.slice(0, 2000), at: new Date() } } });
-  const moved = await SupportTicket.updateOne({ _id: ticket._id, status: 'waiting_user' }, { $set: { status: 'in_progress' } });
-  if (moved.modifiedCount) ticket.status = 'in_progress';
-  require('../engagement/support-notify').toAdmin(ticket, text);
+/**
+ * Append the person's words to THEIR ticket, only while it is still open, in ONE conditional write: the
+ * filter carries the ticket id, the raiser (kind and id) and the open status, so an admin closing the
+ * ticket between any earlier read and this write leaves the ticket untouched (no read-then-$push race).
+ * `key` (optional) makes the append idempotent: a ticket that already has a message with that key is not
+ * appended to again, and the result says it was already delivered.
+ * Returns { ok: true, ticket, duplicate } or { ok: false, reason: 'closed' | 'not_found', ticket }.
+ * Never reports ok unless the words are in the ticket.
+ */
+async function appendToTicket(ticketId, ctx, text, { key = null } = {}) {
+  const scope = { _id: ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub };
+  const entry = { from: ctx.role, fromId: ctx.sub, text: String(text).slice(0, 2000), at: new Date(), ...(key ? { key } : {}) };
+  const ticket = await SupportTicket.findOneAndUpdate(
+    { ...scope, status: { $nin: CLOSED }, ...(key ? { 'messages.key': { $ne: key } } : {}) },
+    { $push: { messages: entry } },
+    { new: true, projection: TICKET_FIELDS },
+  ).lean();
+  if (ticket) {
+    const moved = await SupportTicket.updateOne({ _id: ticket._id, status: 'waiting_user' }, { $set: { status: 'in_progress' } });
+    if (moved.modifiedCount) ticket.status = 'in_progress';
+    require('../engagement/support-notify').toAdmin(ticket, entry.text);
+    return { ok: true, ticket, duplicate: false };
+  }
+  // Nothing matched: already delivered under this key, closed, or not this person's ticket.
+  const current = await SupportTicket.findOne(scope).select(TICKET_FIELDS).lean();
+  if (!current) return { ok: false, reason: 'not_found', ticket: null };
+  if (key && await SupportTicket.exists({ ...scope, 'messages.key': key })) return { ok: true, ticket: current, duplicate: true };
+  return { ok: false, reason: 'closed', ticket: current };
 }
 
 async function saveTicketMessage(conv, ctx, ticket, reused) {
@@ -62,6 +86,32 @@ async function saveTicketMessage(conv, ctx, ticket, reused) {
 }
 
 /**
+ * The conversation's ticket, if it is still open: the note goes in only if the ticket is STILL open at the
+ * write (appendToTicket). Returns { ticket, reused, message }, or null when there is no open ticket (closed
+ * meanwhile included): a new one is then raised.
+ */
+async function addToOpenTicket(conv, ctx, cleanNote) {
+  if (!conv.ticketId) return null;
+  const open = await SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } })
+    .select(TICKET_FIELDS).lean();
+  if (!open) return null;
+  const added = cleanNote ? await appendToTicket(open._id, ctx, cleanNote) : { ok: true, ticket: open };
+  if (!added.ok) return null;
+  return { ticket: added.ticket, reused: true, message: await saveTicketMessage(conv, ctx, added.ticket, true) };
+}
+
+/**
+ * The team had this chat and its ticket is closed: hand it back first (every team reply copied in), so
+ * raising a new ticket never abandons a hand-back half way (team-replies.js). 503 while it cannot finish.
+ */
+async function handBackFirst(conv) {
+  if (!TEAM_STATES.includes(conv.handoff?.state)) return;
+  const back = await require('./team-replies').handBack(conv.toObject(), { state: 'none', by: null, notice: null });
+  if (!back.complete) throw Object.assign(new Error('Your last ticket is still being wrapped up. Try again in a moment.'), { status: 503, code: 'HANDBACK_INCOMPLETE', retryable: true });
+  if (back.conversation) conv.handoff = back.conversation.handoff;
+}
+
+/**
  * Returns { ticket, reused, message }. `category`/`note` come from the person;
  * the rest from the conversation. Throws 404 for a conversation that is not theirs.
  */
@@ -72,20 +122,14 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
   const cleanNote = note ? redact(note).text.trim() : '';
 
   // Already handed over and still open: add to it.
-  if (conv.ticketId) {
-    const open = await SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, status: { $nin: CLOSED } })
-      .select(TICKET_FIELDS).lean();
-    if (open) {
-      if (cleanNote) await addToTicket(open, ctx, cleanNote);
-      const message = await saveTicketMessage(conv, ctx, open, true);
-      return { ticket: open, reused: true, message };
-    }
-  }
+  const existing = await addToOpenTicket(conv, ctx, cleanNote);
+  if (existing) return existing;
+  await handBackFirst(conv);
 
   // Claim the conversation so a second tap waits instead of opening another ticket.
   const previous = conv.handoff?.state || 'none';
   const claimed = await Conversation.findOneAndUpdate(
-    { _id: conv._id, ...owner, 'handoff.state': { $ne: 'creating' } },
+    { _id: conv._id, ...owner, 'handoff.state': { $nin: ['creating', ...TEAM_STATES] } },
     { $set: { 'handoff.state': 'creating', 'handoff.at': new Date() } },
   );
   if (!claimed) throw Object.assign(new Error('Your ticket is being raised. One moment.'), { status: 409, code: 'ALREADY_ESCALATING' });
@@ -96,14 +140,15 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
     const summary = conv.handoff?.summary || null;
     const description = await transcript(conv, { note: cleanNote, summary });
 
-    let ticket = await SupportTicket.findOne({
+    const recent = await SupportTicket.findOne({
       'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, source: 'ai_assistant', category: cat,
       status: { $nin: CLOSED }, createdAt: { $gte: new Date(Date.now() - REUSE_WINDOW_MS) },
     }).sort({ createdAt: -1 }).select(TICKET_FIELDS).lean();
+    // Reused only if it is still open when the transcript is written into it; closed meanwhile: a new one.
+    const added = recent ? await appendToTicket(recent._id, ctx, description) : null;
+    let ticket = added?.ok ? added.ticket : null;
     const reused = Boolean(ticket);
-    if (ticket) {
-      await addToTicket(ticket, ctx, description);
-    } else {
+    if (!ticket) {
       const subject = `Assistant: ${summary || conv.title || 'Help needed'}`.slice(0, 200);
       ticket = await openTicket({
         raisedBy: { kind: ctx.role, id: ctx.sub },
@@ -123,14 +168,14 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
 }
 
 /**
- * A team member has taken over (handoff.state 'human_active'): the person's
- * message goes into the ticket instead of to the model.
+ * A team member has taken over (handoff.state 'human_active'): the person's message goes into the ticket
+ * instead of to the model, in one conditional write (appendToTicket). `key` is the chat message's id, so a
+ * retried or recovered send adds it once. Returns appendToTicket's result; { ok: false, reason: 'no_ticket' }
+ * when the conversation has no ticket.
  */
-async function forwardToTicket(ctx, conv, text) {
-  const ticket = await openTicketOf(ctx, conv);
-  if (!ticket) return null;
-  await addToTicket(ticket, ctx, text);
-  return ticket;
+async function forwardToTicket(ctx, conv, text, { key = null } = {}) {
+  if (!conv.ticketId) return { ok: false, reason: 'no_ticket', ticket: null };
+  return appendToTicket(conv.ticketId, ctx, text, { key });
 }
 
 /** The conversation's ticket, if it is still open and raised by this person; otherwise null. Never a closed one. */
@@ -140,4 +185,10 @@ function openTicketOf(ctx, conv) {
     .select(TICKET_FIELDS).lean();
 }
 
-module.exports = { escalate, forwardToTicket, openTicketOf, ticketRef, transcript, CLOSED, TICKET_FIELDS };
+/** The conversation's ticket in any status, raised by the conversation's owner; null when it has none. */
+function lastTicketOf(conv) {
+  if (!conv.ticketId) return Promise.resolve(null);
+  return SupportTicket.findOne({ _id: conv.ticketId, 'raisedBy.kind': conv.owner.kind, 'raisedBy.id': conv.owner.id }).select(TICKET_FIELDS).lean();
+}
+
+module.exports = { lastTicketOf, escalate, forwardToTicket, appendToTicket, openTicketOf, ticketRef, transcript, CLOSED, TICKET_FIELDS };

@@ -107,7 +107,14 @@ const schema = Joi.object({
   AI_SUPPORT_GLOBAL_DAILY_TOKENS: Joi.number().integer().min(0).default(2_000_000),
   AI_SUPPORT_GLOBAL_DAILY_COST:   Joi.number().min(0).default(0),                    // in AI_SUPPORT_PRICING_CURRENCY; needs a price for every model
   AI_SUPPORT_BUDGET_WARN_PCT:     Joi.number().min(1).max(100).default(80),          // ops alert once a day's use passes this share of a limit
-  AI_SUPPORT_BUDGET_CALL_TOKENS:  Joi.number().integer().min(100).max(200_000).default(3000), // held per model call; charged when usage is not reported
+  // The turn's admission hold, taken before anything is saved: the first provider request draws on it and then holds the
+  // rest of ITS OWN computed maximum (ai-support/request-bound.js). Not a per-request estimate any more.
+  AI_SUPPORT_BUDGET_CALL_TOKENS:  Joi.number().integer().min(100).max(200_000).default(3000),
+  // The smallest answer worth asking for: a request whose max_tokens the budget cannot fund up to this is not sent.
+  AI_SUPPORT_MIN_OUTPUT_TOKENS:   Joi.number().integer().min(16).max(4000).default(256),
+  // Per-model token limits, as JSON: {"<model slug>":{"contextTokens":128000,"maxOutputTokens":4000}}. Optional; copy them
+  // from the provider's model page. A request that cannot fit a configured context window is trimmed, then refused.
+  AI_SUPPORT_MODEL_LIMITS:        Joi.string().allow('').default(''),
   // Per-model prices, per 1 million tokens, as JSON: {"<model slug>":{"input":0.1,"output":0.4}}. Copy them from the
   // provider's price list; nothing here is a default. A model without a price has no cost estimate (tokens are still counted).
   AI_SUPPORT_PRICING:             Joi.string().allow('').default(''),
@@ -236,7 +243,9 @@ module.exports = {
       dailyCost:   env.AI_SUPPORT_GLOBAL_DAILY_COST,
       warnPct:     env.AI_SUPPORT_BUDGET_WARN_PCT,
       callTokens:  env.AI_SUPPORT_BUDGET_CALL_TOKENS,
+      minOutputTokens: env.AI_SUPPORT_MIN_OUTPUT_TOKENS,
     },
+    modelLimits:     env.AI_SUPPORT_MODEL_LIMITS,
     pricing:         env.AI_SUPPORT_PRICING,
     pricingCurrency: env.AI_SUPPORT_PRICING_CURRENCY,
     failureAlert:    env.AI_SUPPORT_FAILURE_ALERT,

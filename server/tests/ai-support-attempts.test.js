@@ -17,6 +17,7 @@ const savedKey = config.ai.apiKey;
 let app; let User; let Usage; let budget; let limiter;
 let n = 0;
 let calls = [];
+let bodies = []; // every request body that would have left the process: model, max_tokens, messages
 
 beforeAll(async () => {
   await startMongo();
@@ -35,6 +36,7 @@ afterAll(async () => {
 });
 beforeEach(async () => {
   calls = [];
+  bodies = [];
   breaker.reset(BREAKER_KEY);
   config.ai.apiKey = 'test-key-not-real';
   Object.assign(config.aiSupport, {
@@ -57,7 +59,9 @@ const fail = (code) => ({ status: code, ok: false, json: async () => ({ error: {
 function upstream(...answers) {
   global.fetch = jest.fn(async (url, init) => {
     expect(String(url)).toMatch(/^https:\/\/openrouter\.ai\//);
-    calls.push(JSON.parse(init.body).model);
+    const body = JSON.parse(init.body);
+    calls.push(body.model);
+    bodies.push(body);
     const next = answers.shift();
     if (!next) throw new Error('more provider requests than the test allowed');
     return next;
@@ -74,10 +78,24 @@ async function person() {
 }
 const say = (p, text, cmid) => request(app).post(`/api/ai-support/conversations/${p.id}/messages`).set(p.headers).send({ text, clientMessageId: cmid });
 const today = () => budget.status(budget.utcDay(Date.now()));
+const { inputBound } = require('../src/modules/ai-support/request-bound');
+/** The maximum a sent request held: its input bound plus the max_tokens it was sent with. */
+const heldFor = (b) => inputBound(b.messages, { json: Boolean(b.response_format) }) + b.max_tokens;
+/** The maximum the first request of a turn with this text holds, measured on a turn with room to spare (then forgotten). */
+async function measure(text) {
+  upstream(answer('probe'));
+  const probe = await person();
+  await say(probe, text, `probe-${n}`);
+  const R = heldFor(bodies[0]);
+  calls = []; bodies = [];
+  await require('../src/config/redis').redis.flushall();
+  await Usage.deleteMany({});
+  return { R };
+}
 const dayCount = async (p, cmid) => Number(await require('../src/config/redis').redis.get(limiter.keysFor(p.ctx, { conversationId: p.id, clientMessageId: cmid, now: Date.now() }).day) || 0);
 
-describe('one reservation per outbound request', () => {
-  test('a fallback is its own request: each one is reserved before it is sent, and the turn settles what they used', async () => {
+describe('one reservation per outbound request, each its own computed maximum', () => {
+  test('a fallback is its own request: each holds its own maximum before it is sent, and the turn settles what they used', async () => {
     upstream(fail(429), answer('Refunds go to your wallet.'));
     const p = await person();
     const r = await say(p, 'how do refunds work?', 'a-1');
@@ -86,25 +104,34 @@ describe('one reservation per outbound request', () => {
     expect(calls).toEqual(['m/one', 'm/two']);
     const st = await today();
     expect(st).toMatchObject({ attempts: 2, turns: 1, heldTokens: 0, usedTokens: 120 }); // 429 charged nothing, the answer 100 + 20
-    expect(await Usage.countDocuments({})).toBe(2);
+    const rows = await Usage.find({}).sort({ createdAt: 1, _id: 1 }).lean();
+    expect(rows).toHaveLength(2);
+    // Each row records what its request held: exactly the bound of the body that was sent.
+    expect(rows.map((x) => x.reservedTokens)).toEqual(bodies.map(heldFor));
+    expect(rows.every((x) => x.chargedTokens <= x.reservedTokens && x.overrunTokens === 0)).toBe(true);
   });
 
-  test('a tool round trip is a second request, reserved like the first', async () => {
+  test('a tool round trip is a second request, holding the larger maximum of its larger request', async () => {
     upstream(tool('list_my_tickets'), answer('You have no open tickets.'));
     const p = await person();
     const r = await say(p, 'show my tickets', 'a-2');
     expect(r.body.assistantMessage.kind).toBe('answer');
     expect(calls).toHaveLength(2);
     expect(await today()).toMatchObject({ attempts: 2, usedTokens: 100 + 120 });
+    // The second request carries the tool call and its result: more input, so a larger hold.
+    expect(bodies[1].messages.length).toBe(bodies[0].messages.length + 2);
+    expect(heldFor(bodies[1])).toBeGreaterThan(heldFor(bodies[0]));
   });
 
   test('room for exactly one request: the fallback is refused BEFORE it is sent, so the cap is never passed', async () => {
-    config.aiSupport.budget.dailyTokens = 3000; // one request's estimate
+    const { R } = await measure('how do refunds work?');
+    config.aiSupport.budget.dailyTokens = R + 200; // the first request's maximum, and less than the smallest second one
     upstream(fail(503), answer('never sent'));
     const p = await person();
     const r = await say(p, 'how do refunds work?', 'a-3');
     expect(r.status).toBe(200);
     expect(calls).toEqual(['m/one']); // the second model was never asked
+    expect(heldFor(bodies[0])).toBe(R);
     expect(r.body.assistantMessage).toMatchObject({ kind: 'unavailable' });
     expect(r.body.assistantMessage.text).toMatch(/busy/);
     const st = await today();
@@ -113,8 +140,9 @@ describe('one reservation per outbound request', () => {
     expect(await dayCount(p, 'a-3')).toBe(1);
   });
 
-  test('three models failing with a reservation for one turn: never more requests than were reserved', async () => {
-    config.aiSupport.budget.dailyTokens = 6000; // two requests
+  test('three models failing with room for two requests: never more requests than were held', async () => {
+    const { R } = await measure('hello');
+    config.aiSupport.budget.dailyTokens = 2 * R + 100;
     upstream(fail(500), fail(500), fail(500), fail(500));
     const p = await person();
     await say(p, 'hello', 'a-4');
@@ -140,7 +168,7 @@ describe('one reservation per outbound request', () => {
     const p = await person();
     upstream(fail(429), answer('never sent'));
     const first = global.fetch;
-    // Redis goes away right after the first request: the second one cannot be reserved, so it is not sent.
+    // Redis goes away right after the first request: the second one cannot be held, so it is not sent.
     global.fetch = jest.fn(async (...args) => { const res = await first(...args); limiter.deps.isReady = () => false; return res; });
     const r = await say(p, 'hello', 'a-6');
     limiter.deps.isReady = () => true;
@@ -151,7 +179,7 @@ describe('one reservation per outbound request', () => {
 
 describe('the person is not charged for work that never reached the provider', () => {
   test('budget refused up front: 429, no request, the account turn is given back; a later retry is charged once', async () => {
-    config.aiSupport.budget.dailyTokens = 2000; // less than one request
+    config.aiSupport.budget.dailyTokens = 2000; // less than the admission hold (3000): the turn cannot even start
     upstream();
     const p = await person();
     const r = await say(p, 'hello', 'g-1');

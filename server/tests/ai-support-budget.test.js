@@ -50,14 +50,15 @@ const hold = (n, now = T0) => budget.reserve({ conversationId: 'c1', clientMessa
 const flush = () => new Promise((r) => setTimeout(r, 50));
 
 describe('reserve and settle', () => {
-  test('a turn holds one request\'s estimate, then is charged what it used', async () => {
+  test('a turn takes its admission hold (no request is sent on it alone), then is charged what it used', async () => {
     const h = await hold(1);
     expect(h).toMatchObject({ outcome: 'ok', day: '2026-12-10', estimate: { tokens: 3000, nano: 0 } });
     expect(h.totals).toMatchObject({ usedTokens: 0, heldTokens: 3000 });
     const s = await budget.settle(h, { tokens: 1234 }, T0 + 1000);
     expect(s).toMatchObject({ outcome: 'ok', totals: { usedTokens: 1234, heldTokens: 0 } });
     const st = await budget.status('2026-12-10');
-    expect(st).toMatchObject({ usedTokens: 1234, heldTokens: 0, turns: 1, attempts: 1, expiredHolds: 0, refused: 0 });
+    // attempts counts provider requests, each held by extend; the admission hold is not one.
+    expect(st).toMatchObject({ usedTokens: 1234, heldTokens: 0, turns: 1, attempts: 0, expiredHolds: 0, refused: 0 });
   });
 
   test('a retry of the same message reuses its hold; settling twice charges once', async () => {
@@ -214,56 +215,216 @@ describe('when Redis fails', () => {
   });
 });
 
-describe('every outbound request holds its own reservation', () => {
-  test('extend adds one request to the turn\'s hold; settle releases all of it and charges what was used', async () => {
-    const h = await hold(1);
-    await budget.extend(h, T0 + 10);
-    await budget.extend(h, T0 + 20);
+describe('every outbound request holds its own computed maximum', () => {
+  const { inputBound } = require('../src/modules/ai-support/request-bound');
+  const sys = (chars) => ({ role: 'system', content: 'r'.repeat(chars) });
+  const msg = (role, chars) => ({ role, content: 'x'.repeat(chars) });
+  const req = (messages, extra = {}) => ({ model: 'm/cheap', json: true, messages, maxTokens: 700, ...extra });
+  const held = async () => (await budget.status('2026-12-10')).heldTokens;
+
+  test('extend holds the request\'s input bound plus its max_tokens; settle releases all of it and charges what was used', async () => {
+    const h = await hold(1); // the admission hold: 3000
+    const r1 = await budget.extend(h, { inputTokens: 5000, wantOut: 700, minOut: 256, model: 'm/cheap', credit: { tokens: 3000, nano: 0 } }, T0 + 10);
+    expect(r1).toMatchObject({ out: 700, added: { tokens: 2700 } }); // 5700, of which 3000 was already held as credit
+    const r2 = await budget.extend(h, { inputTokens: 6000, wantOut: 700, minOut: 256, model: 'm/cheap' }, T0 + 20);
+    expect(r2).toMatchObject({ out: 700, added: { tokens: 6700 } });
     let st = await budget.status('2026-12-10');
-    expect(st).toMatchObject({ heldTokens: 9000, turns: 1, attempts: 3 });
+    expect(st).toMatchObject({ heldTokens: 3000 + 2700 + 6700, turns: 1, attempts: 2 });
     await budget.settle(h, { tokens: 2500 }, T0 + 30);
     st = await budget.status('2026-12-10');
     expect(st).toMatchObject({ heldTokens: 0, usedTokens: 2500 });
   });
 
-  test('the gate: the first request uses the turn\'s hold, each later one extends it first, a refusal sends nothing', async () => {
-    config.aiSupport.budget.dailyTokens = 9000; // room for three requests
+  test('the gate holds exactly the bound of the messages being sent: long history, large system instructions, large tool results', async () => {
     const h = await hold(1);
     const gate = budget.attemptGate(h);
-    await gate.beforeAttempt(); // uses the hold reserve() made: no Redis call
-    expect((await budget.status('2026-12-10')).heldTokens).toBe(3000);
-    await gate.beforeAttempt();
-    await gate.beforeAttempt();
-    expect((await budget.status('2026-12-10')).heldTokens).toBe(9000);
-    await expect(gate.beforeAttempt()).rejects.toMatchObject({ code: 'AI_BUDGET_BUSY' });
-    expect(gate).toMatchObject({ sent: 3, reserved: 3 });
+    const history = Array.from({ length: 10 }, (_, i) => msg(i % 2 ? 'assistant' : 'user', 3900));
+    const big = [sys(20_000), ...history, msg('user', 500), msg('assistant', 80), msg('user', 6000)]; // a tool call and a 6000-char result
+    const g = await gate.beforeAttempt(req(big));
+    expect(g.maxTokens).toBe(700);
+    expect(g.reserved.input).toBe(inputBound(big, { json: true }));
+    expect(g.reserved.input).toBeGreaterThan(20_000 + 39_000 + 6_500); // every byte of every part is counted
+    expect(g.reserved.tokens).toBe(g.reserved.input + 700);
+    expect(await held()).toBe(g.reserved.tokens); // the 3000 admission credit is part of it, not extra
+    expect(g.messages).toBe(big); // nothing trimmed when it fits
+  });
+
+  test('multiple tool rounds: each round holds its own, larger maximum; the total held is their sum', async () => {
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    const m1 = [sys(4000), msg('user', 200)];
+    const m2 = [...m1, msg('assistant', 60), msg('user', 3000)];
+    const m3 = [...m2, msg('assistant', 60), msg('user', 3000)];
+    const grants = [];
+    for (const m of [m1, m2, m3]) grants.push(await gate.beforeAttempt(req(m)));
+    expect(grants[1].reserved.tokens).toBeGreaterThan(grants[0].reserved.tokens);
+    expect(grants[2].reserved.tokens).toBeGreaterThan(grants[1].reserved.tokens);
+    expect(await held()).toBe(grants.reduce((s2, g) => s2 + g.reserved.tokens, 0));
+    expect((await budget.status('2026-12-10')).attempts).toBe(3);
+  });
+
+  test('max_tokens is clamped to what the room left can pay for, and the request is refused when not even the minimum fits', async () => {
+    const m = [sys(4000), msg('user', 200)];
+    const input = inputBound(m, { json: true });
+    config.aiSupport.budget.dailyTokens = input + 400; // room for 400 output tokens, less than the 700 wanted
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    const g = await gate.beforeAttempt(req(m));
+    expect(g.maxTokens).toBe(400);
+    expect(await held()).toBe(input + 400); // exactly the limit, never past it
+    await expect(gate.beforeAttempt(req(m))).rejects.toMatchObject({ code: 'AI_BUDGET_BUSY' });
+    expect(gate).toMatchObject({ sent: 1 });
     expect(gate.refusal.code).toBe('AI_BUDGET_BUSY');
+    expect(await held()).toBe(input + 400);
+  });
+
+  test('budget exhausted before a provider request: refused, nothing more held, the request is never sent', async () => {
+    config.aiSupport.budget.dailyTokens = 12_000;
+    const a = await hold(1);
+    await budget.settle(a, { tokens: 9000 }, T0 + 1); // 9000 spent: 3000 left
+    const h = await hold(2); // the 3000 admission still fits
+    const gate = budget.attemptGate(h);
+    await expect(gate.beforeAttempt(req([sys(4000), msg('user', 100)]))).rejects.toMatchObject({ status: 429, code: 'AI_BUDGET_EXHAUSTED' });
+    expect(gate.sent).toBe(0);
+    expect((await budget.status('2026-12-10')).heldTokens).toBe(3000); // only the admission hold, released at settle
+  });
+
+  test('too little room for the history: it is dropped and the request is held without it; never the system or the question', async () => {
+    const past = [msg('user', 3000), msg('assistant', 3000)];
+    const m = [sys(4000), ...past, msg('user', 200)];
+    const lean = [m[0], m[3]];
+    config.aiSupport.budget.dailyTokens = inputBound(lean, { json: true }) + 700; // fits without the history only
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    gate.trimmable = new Set(past);
+    const g = await gate.beforeAttempt(req(m));
+    expect(g.messages).toEqual(lean);
+    expect(g.reserved.input).toBe(inputBound(lean, { json: true }));
+  });
+
+  test('a configured context window: history is trimmed oldest first to fit; a request that cannot fit is refused (AI_REQUEST_TOO_LARGE)', async () => {
+    const past = [msg('user', 3000), msg('assistant', 3000), msg('user', 3000), msg('assistant', 3000)];
+    const m = [sys(2000), ...past, msg('user', 100)];
+    const keep = [m[0], past[2], past[3], m[5]];
+    config.aiSupport.modelLimits = JSON.stringify({ 'm/cheap': { contextTokens: inputBound(keep, { json: true }) + 300, maxOutputTokens: 500 } });
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    gate.trimmable = new Set(past);
+    const g = await gate.beforeAttempt(req(m));
+    expect(g.messages).toEqual(keep); // the two oldest dropped
+    expect(g.maxTokens).toBe(300); // what is left of the window, under the model's own 500
+    config.aiSupport.modelLimits = JSON.stringify({ 'm/cheap': { contextTokens: 1000 } });
+    await expect(budget.attemptGate(await hold(2)).beforeAttempt(req([sys(5000), msg('user', 10)]))).rejects.toMatchObject({ code: 'AI_REQUEST_TOO_LARGE' });
+    config.aiSupport.modelLimits = 'not json';
+    expect(budget.configured()).toMatchObject({ ok: false, reason: expect.stringMatching(/^model_limits/) });
+    config.aiSupport.modelLimits = '';
+  });
+
+  test('a money limit holds each request at ITS model\'s prices, input and output apart', async () => {
+    config.aiSupport.pricing = JSON.stringify({ 'm/cheap': { input: 0.1, output: 0.4 }, 'm/dear': { input: 3, output: 15 } });
+    config.aiSupport.budget = { ...config.aiSupport.budget, dailyTokens: 0, dailyCost: 1 };
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    const m = [sys(1000), msg('user', 100)];
+    const input = inputBound(m, { json: true });
+    const cheap = await gate.beforeAttempt(req(m, { model: 'm/cheap' }));
+    const dear = await gate.beforeAttempt(req(m, { model: 'm/dear' }));
+    expect(cheap.reserved.nano).toBe(input * 100 + 700 * 400);
+    expect(dear.reserved.nano).toBe(input * 3000 + 700 * 15000);
   });
 
   test('AI_SUPPORT_MAX_ATTEMPTS_PER_TURN caps the requests in one turn, before any reservation', async () => {
     const h = await hold(1);
     const gate = budget.attemptGate(h, { maxAttempts: 1 });
-    await gate.beforeAttempt();
-    await expect(gate.beforeAttempt()).rejects.toMatchObject({ code: 'AI_ATTEMPT_LIMIT', max: 1 });
+    await gate.beforeAttempt(req([sys(100), msg('user', 10)]));
+    await expect(gate.beforeAttempt(req([sys(100), msg('user', 10)]))).rejects.toMatchObject({ code: 'AI_ATTEMPT_LIMIT', max: 1 });
     expect((await budget.status('2026-12-10')).attempts).toBe(1);
   });
 
-  test('concurrent extends across turns never hold more than the limit', async () => {
-    config.aiSupport.budget.dailyTokens = 30_000;
+  test('concurrent requests across turns never hold more than the limit', async () => {
+    const m = [sys(4000), msg('user', 200)];
+    const each = inputBound(m, { json: true }) + 700;
+    config.aiSupport.budget.dailyTokens = 15_000 + 5 * each; // five admission holds, and room for exactly five requests beyond them
     const holds = [];
     for (let i = 0; i < 5; i += 1) holds.push(await hold(i)); // 15 000 held
-    const results = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => budget.extend(holds[i % 5], T0 + i)));
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(5); // 5 more x 3000 = 30 000
-    expect((await budget.status('2026-12-10')).heldTokens).toBe(30_000);
+    const results = await Promise.allSettled(Array.from({ length: 40 }, (_, i) => budget.extend(holds[i % 5], { inputTokens: each - 700, wantOut: 700, minOut: 700, model: 'm/cheap' }, T0 + i)));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(5);
+    expect((await budget.status('2026-12-10')).heldTokens).toBe(15_000 + 5 * each);
+  });
+
+  test('a fallback after a failed request holds again; the failed one is released at settle and charged nothing', async () => {
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    const m = [sys(3000), msg('user', 100)];
+    const a1 = await gate.beforeAttempt(req(m, { model: 'm/cheap' }));
+    const a2 = await gate.beforeAttempt(req(m, { model: 'm/dear' }));
+    expect(await held()).toBe(a1.reserved.tokens + a2.reserved.tokens);
+    await usage.settleTurn(h, [
+      { model: 'm/cheap', outcome: 'UPSTREAM', sent: true, usage: null, reserved: a1.reserved },
+      { model: 'm/dear', outcome: 'ok', sent: true, usage: { promptTokens: 900, completionTokens: 100 }, reserved: a2.reserved },
+    ]);
+    const st = await budget.status('2026-12-10');
+    expect(st).toMatchObject({ heldTokens: 0, usedTokens: 1000, overrunTokens: 0 });
   });
 
   test('an extend that cannot reach Redis refuses (503): the request is not sent', async () => {
     const h = await hold(1);
-    limiter.deps.isReady = () => false;
     const gate = budget.attemptGate(h);
-    await gate.beforeAttempt();
-    await expect(gate.beforeAttempt()).rejects.toMatchObject({ status: 503, code: 'AI_BUDGET_UNAVAILABLE', reason: 'redis' });
+    await gate.beforeAttempt(req([sys(100), msg('user', 10)]));
+    limiter.deps.isReady = () => false;
+    await expect(gate.beforeAttempt(req([sys(100), msg('user', 10)]))).rejects.toMatchObject({ status: 503, code: 'AI_BUDGET_UNAVAILABLE', reason: 'redis' });
     expect(gate.sent).toBe(1);
+  });
+});
+
+describe('settlement never exceeds what was held', () => {
+  const m = [{ role: 'system', content: 's'.repeat(2000) }, { role: 'user', content: 'q' }];
+  async function oneRequest() {
+    const h = await hold(1);
+    const gate = budget.attemptGate(h);
+    const g = await gate.beforeAttempt({ model: 'm/cheap', json: true, messages: m, maxTokens: 700 });
+    return { h, g };
+  }
+
+  test('usage that approaches the hold is charged exactly; nothing is left held', async () => {
+    const { h, g } = await oneRequest();
+    const prompt = g.reserved.input - 1; const completion = g.reserved.output; // one token under the maximum
+    const c = await usage.settleTurn(h, [{ model: 'm/cheap', outcome: 'ok', sent: true, usage: { promptTokens: prompt, completionTokens: completion }, reserved: g.reserved }]);
+    expect(c.tokens).toBe(prompt + completion);
+    expect(c.overTokens).toBe(0);
+    expect(await budget.status('2026-12-10')).toMatchObject({ heldTokens: 0, usedTokens: prompt + completion, overrunTokens: 0 });
+  });
+
+  test('usage reported beyond the hold: charged at the hold, the excess is an overrun counted against the limit and alerted', async () => {
+    const { h, g } = await oneRequest();
+    const c = await usage.settleTurn(h, [{ model: 'm/cheap', outcome: 'ok', sent: true, usage: { promptTokens: g.reserved.input + 500, completionTokens: g.reserved.output }, reserved: g.reserved }]);
+    expect(c.rows[0]).toMatchObject({ chargedTokens: g.reserved.tokens, overrunTokens: 500, reservedTokens: g.reserved.tokens });
+    const st = await budget.status('2026-12-10');
+    expect(st).toMatchObject({ heldTokens: 0, overrunTokens: 500, usedTokens: g.reserved.tokens + 500 });
+    await flush();
+    expect(await OpsAlert.findOne({ openKey: 'ai-support:accounting:reservation_overrun' }).lean()).toBeTruthy();
+    expect((await Usage.findOne({}).lean())).toMatchObject({ chargedTokens: g.reserved.tokens, overrunTokens: 500 });
+  });
+
+  test('no usage reported, or a timeout: charged the whole hold (the maximum), never more', async () => {
+    const { h, g } = await oneRequest();
+    const c = usage.chargeOf([
+      { model: 'm/cheap', outcome: 'ok', sent: true, usage: null, reserved: g.reserved },
+      { model: 'm/cheap', outcome: 'TIMEOUT', sent: true, usage: null, reserved: g.reserved },
+      { model: 'm/cheap', outcome: 'ok', sent: true, usage: { promptTokens: 10, completionTokens: null }, reserved: g.reserved },
+    ]);
+    expect(c.rows.map((r) => r.chargedTokens)).toEqual([g.reserved.tokens, g.reserved.tokens, 10 + g.reserved.output]);
+    expect(c.overTokens).toBe(0);
+    await budget.settle(h, { tokens: 0 });
+  });
+
+  test('the admin snapshot charges expired holds first, so it never shows a dead hold as held', async () => {
+    budget.TIMING.holdMs = 1000;
+    await hold(1);
+    expect((await budget.status('2026-12-10')).heldTokens).toBe(3000);
+    jest.setSystemTime(T0 + 5000);
+    const st = await budget.status('2026-12-10', T0 + 5000);
+    expect(st).toMatchObject({ heldTokens: 0, usedTokens: 3000, expiredHolds: 1 });
   });
 });
 

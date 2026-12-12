@@ -118,19 +118,20 @@ describe('bounded queries', () => {
     expect(t).not.toHaveProperty('messages');
   });
 
-  test('a page of team replies is filtered and sliced in the database: at most one page comes back', async () => {
+  test('a page of the ticket is sliced in the database at a cursor: at most one page comes back, only to its owner', async () => {
     const { c, ticketId } = await escalated();
-    const since = new Date(Date.now() - 1000);
     await SupportTicket.updateOne({ _id: ticketId }, { $push: { messages: { $each: Array.from({ length: 130 }, (_, i) => ({ from: i % 2 ? 'admin' : 'user', text: `m${i}`, at: new Date() })) } } });
     const owner = { kind: 'user', id: c._id };
-    const p0 = await teamReplies.replyPage(new mongoose.Types.ObjectId(ticketId), owner, { since, skip: 0 });
+    const tid = new mongoose.Types.ObjectId(ticketId);
+    const base = (await SupportTicket.findById(ticketId).lean()).messages.length - 130; // the opening description
+    const p0 = await teamReplies.rawPage(tid, owner, base);
     expect(p0).toHaveLength(teamReplies.PAGE_SIZE);
-    expect(p0.every((m) => m.from === 'admin')).toBe(true);
-    expect(p0[0].text).toBe('m1'); // oldest first
-    const p1 = await teamReplies.replyPage(new mongoose.Types.ObjectId(ticketId), owner, { since, skip: 50 });
-    expect(p1).toHaveLength(15);
+    expect(p0[0].text).toBe('m0'); // in the order they were saved
+    const p2 = await teamReplies.rawPage(tid, owner, base + 100);
+    expect(p2).toHaveLength(30);
+    expect(await teamReplies.ticketLength(tid, owner)).toBe(base + 130);
     // Another owner gets nothing at all from this ticket.
-    expect(await teamReplies.replyPage(new mongoose.Types.ObjectId(ticketId), { kind: 'user', id: new mongoose.Types.ObjectId() }, { since })).toBeNull();
+    expect(await teamReplies.rawPage(tid, { kind: 'user', id: new mongoose.Types.ObjectId() }, 0)).toBeNull();
   });
 });
 
@@ -218,22 +219,24 @@ describe('catch-up and hand-back never lose a team reply', () => {
     const real = Message.create.bind(Message);
     let failures = 0;
     const spy = jest.spyOn(Message, 'create').mockImplementation((doc, ...rest) => {
-      if (doc?.kind === 'team_reply' && failures < 1) { failures += 1; return Promise.reject(new Error('db write failed')); }
+      if (doc?.kind === 'team_reply') { failures += 1; return Promise.reject(new Error('db write failed')); }
       return real(doc, ...rest);
     });
     const r1 = await release(ticketId, a.headers);
     expect(r1.status).toBe(503);
     expect(r1.body.code).toBe('HANDBACK_INCOMPLETE');
     let conv = await Conversation.findById(id).lean();
-    expect(conv.handoff.state).toBe('human_active');
+    expect(conv.handoff.state).toBe('handing_back'); // still with the team (it behaves as human_active) until every reply is in
+    expect(conv.teamSync).toMatchObject({ until: null, backTo: { state: 'ticket_open' }, lastError: 'copy_failed' });
     expect(await Message.countDocuments({ conversationId: id, kind: 'notice', text: /answering again/ })).toBe(0);
     // While it is still with the team, the person's messages keep going to the ticket, never the model.
     const s = await request(app).post(`/api/ai-support/conversations/${id}/messages`).set(h).send({ text: 'hello?', clientMessageId: 'hb-1' });
     expect(s.body.assistantMessage.kind).toBe('notice');
     expect(provider.completeWithFallback).not.toHaveBeenCalled();
+    expect(failures).toBeGreaterThanOrEqual(2); // the send tried to finish the hand-back too, and could not
 
-    const r2 = await release(ticketId, a.headers);
     spy.mockRestore();
+    const r2 = await release(ticketId, a.headers);
     expect(r2.status).toBe(200);
     expect(r2.body.conversations[0]).toMatchObject({ state: 'ticket_open', changed: true });
     conv = await Conversation.findById(id).lean();
@@ -257,7 +260,8 @@ describe('catch-up and hand-back never lose a team reply', () => {
     const spy = jest.spyOn(Message, 'create').mockImplementation((doc, ...rest) => (doc?.kind === 'team_reply' ? Promise.reject(new Error('db')) : real(doc, ...rest)));
     const s1 = await request(app).post(`/api/ai-support/conversations/${id}/messages`).set(h).send({ text: 'thanks', clientMessageId: 'rc-1' });
     expect(s1.body.assistantMessage.kind).toBe('notice'); // still with the team: nothing goes to the model yet
-    expect((await Conversation.findById(id).lean()).handoff.state).toBe('human_active');
+    expect((await Conversation.findById(id).lean()).handoff.state).toBe('handing_back');
+    expect(provider.completeWithFallback).not.toHaveBeenCalled();
     spy.mockRestore();
     provider.completeWithFallback.mockResolvedValue({ text: JSON.stringify({ type: 'answer', message: 'Glad it is sorted.' }), model: 'mock' });
     const s2 = await request(app).post(`/api/ai-support/conversations/${id}/messages`).set(h).send({ text: 'thanks again', clientMessageId: 'rc-2' });

@@ -52,6 +52,9 @@ const ticketSchema = new mongoose.Schema(
         fromId: mongoose.Schema.Types.ObjectId,
         text: String,
         at: { type: Date, default: Date.now },
+        // Set by the AI assistant's appends (ai-support/escalation appendToTicket): one key per chat message,
+        // so a retried send never adds the same words twice. Absent on everything else.
+        key: { type: String, default: undefined },
       },
     ],
 

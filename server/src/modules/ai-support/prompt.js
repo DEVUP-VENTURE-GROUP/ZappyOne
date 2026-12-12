@@ -68,6 +68,20 @@ function historyMessages(history) {
 }
 
 const userTurn = (text) => ({ role: 'user', content: `<user_message>\n${fence(text)}\n</user_message>` });
-const toolTurn = (name, payload) => ({ role: 'user', content: `<tool_result name="${name}">\n${fence(JSON.stringify(payload))}\n</tool_result>\nNow reply with one JSON object.` });
+// A tool result is capped, so one large lookup cannot crowd out the answer or the budget (request-bound.js counts what is sent).
+const TOOL_RESULT_MAX_CHARS = 6000;
+function toolPayload(payload) {
+  const json = JSON.stringify(payload);
+  if (json.length <= TOOL_RESULT_MAX_CHARS) return json;
+  // Escaping makes the wrapped text longer than its slice: shrink until the whole payload fits the cap.
+  let partial = json.slice(0, TOOL_RESULT_MAX_CHARS);
+  let out = JSON.stringify({ truncated: true, partial });
+  while (out.length > TOOL_RESULT_MAX_CHARS) {
+    partial = partial.slice(0, Math.max(0, partial.length - (out.length - TOOL_RESULT_MAX_CHARS) - 1));
+    out = JSON.stringify({ truncated: true, partial });
+  }
+  return out;
+}
+const toolTurn = (name, payload) => ({ role: 'user', content: `<tool_result name="${name}">\n${fence(toolPayload(payload))}\n</tool_result>\nNow reply with one JSON object.` });
 
-module.exports = { systemPrompt, historyMessages, userTurn, toolTurn, CANARY, CATEGORIES };
+module.exports = { systemPrompt, historyMessages, userTurn, toolTurn, CANARY, CATEGORIES, TOOL_RESULT_MAX_CHARS };

@@ -54,11 +54,45 @@ const messageSchema = new mongoose.Schema(
       id: { type: mongoose.Schema.Types.ObjectId, default: undefined },
     },
     ticketMessageId: { type: mongoose.Schema.Types.ObjectId, default: undefined },
+    // A system line written once per event (the hand-back notice), keyed so two instances finishing the
+    // same hand-back post it once. Never set by the app.
+    systemKey: { type: String, maxlength: 80, default: undefined },
+    // A notice the person can act on: 'ticket_closed' = their message could not reach the team because the
+    // ticket is resolved or closed (the app offers "Open ticket" and "Raise a new ticket").
+    action: { type: String, enum: ['ticket_closed', null], default: null },
+    /**
+     * The person's message only: where its answer is (ai-support.service send), durable so a send that is
+     * interrupted (a failed save, a server restart) is finished later, once:
+     *   processing    being answered by the instance holding the lease (owner, until)
+     *   answer_ready  the reply is decided (`result`) but not saved yet: recovery saves it, never asks again
+     *   completed     the reply is saved (replyTo points at this message)
+     *   failed        could not be answered; a retry with the same clientMessageId runs it again
+     * tries counts runs of this message (a retry runs it again at most MAX_TURN_TRIES times).
+     */
+    turn: {
+      state: { type: String, enum: ['processing', 'answer_ready', 'completed', 'failed', null], default: undefined },
+      owner: { type: String, default: undefined },
+      until: { type: Date, default: undefined },
+      tries: { type: Number, default: undefined },
+      route: { type: String, enum: ['model', 'team', 'closed', null], default: undefined },
+      result: { type: mongoose.Schema.Types.Mixed, default: undefined },
+      error: { type: String, default: undefined },
+    },
   },
   { timestamps: true },
 );
 
-messageSchema.index({ conversationId: 1, createdAt: 1 });
+// Pages are read by (createdAt, _id) within a conversation (ai-support.service messagePage): the id breaks ties.
+messageSchema.index({ conversationId: 1, createdAt: 1, _id: 1 });
+// One reply per message: a recovered or raced send can never post a second answer.
+messageSchema.index(
+  { conversationId: 1, replyTo: 1 },
+  { unique: true, partialFilterExpression: { replyTo: { $type: 'objectId' } } },
+);
+messageSchema.index(
+  { conversationId: 1, systemKey: 1 },
+  { unique: true, partialFilterExpression: { systemKey: { $type: 'string' } } },
+);
 messageSchema.index(
   { conversationId: 1, clientMessageId: 1 },
   { unique: true, partialFilterExpression: { clientMessageId: { $type: 'string' } } },

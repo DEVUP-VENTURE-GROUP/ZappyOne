@@ -107,11 +107,12 @@ function budgetBusy(day, totals = null) {
 /** Limits or accounting could not be enforced or recorded: redis, settle, usage_record, limiter. */
 function accountingFailure(what, reason = null) {
   return raise(`ai-support:accounting:${what}`, {
-    title: `AI assistant: ${{ redis: 'budget unavailable (Redis)', settle: 'budget could not be settled', usage_record: 'usage could not be recorded', limiter: 'per-account limits unavailable (Redis)', limiter_release: 'an unused per-account turn could not be given back' }[what] || what}`,
+    title: `AI assistant: ${{ redis: 'budget unavailable (Redis)', settle: 'budget could not be settled', usage_record: 'usage could not be recorded', limiter: 'per-account limits unavailable (Redis)', limiter_release: 'an unused per-account turn could not be given back', reservation_overrun: 'a request used more than its held maximum' }[what] || what}`,
     body: {
       settle: 'Answers continue. An unsettled hold is charged at its full estimate when it expires, so the budget is over-counted, never under-counted.',
       usage_record: 'Answers continue. Usage rows for some requests were not saved; the budget itself was settled.',
       limiter_release: 'Answers continue. A refused message still counts against that person\'s per-account limit (over-counted, never under-counted); a retry of the same message reuses it.',
+      reservation_overrun: 'Answers continue. The provider billed beyond the request\'s computed maximum (a hidden prompt, or max_tokens not honoured). The excess is counted against the daily limit; check the provider-side spending limit and AI_SUPPORT_MODEL_LIMITS.',
     }[what] || 'The assistant is not answering (it fails closed). People can still raise tickets.',
     data: { what, reason: reason ? String(reason).slice(0, 80) : null }, urgent: what === 'redis' || what === 'limiter',
   });
