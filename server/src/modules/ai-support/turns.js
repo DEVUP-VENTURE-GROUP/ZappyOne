@@ -25,8 +25,8 @@ const expiry = (now = Date.now()) => new Date(now + LEASE.ms);
 
 /** The person's own message with this clientMessageId in this conversation, or null. */
 function findSent(conversationId, clientMessageId) {
-  if (!clientMessageId) return null;
-  return Message.findOne({ conversationId, clientMessageId, role: 'user' }).lean();
+  if (!clientMessageId || typeof clientMessageId !== 'string') return null;
+  return Message.findOne({ conversationId, clientMessageId: { $eq: clientMessageId }, role: 'user' }).lean();
 }
 
 /** The saved reply to a message, if any. */

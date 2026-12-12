@@ -22,8 +22,13 @@ const AUDIENCE_LABEL = {
 };
 const CATEGORIES = ['payment', 'account', 'order', 'kyc', 'app_bug', 'complaint', 'other'];
 
-/** Wrap untrusted text so it cannot close our tags. */
-const fence = (s) => String(s ?? '').replace(/<\/?(user_message|knowledge|passage|tool_result)[^>]*>/gi, '');
+/**
+ * Untrusted text can never open or close one of our tags: the "<" of anything that would start one
+ * (<passage, </user_message, < /tool_result ...) becomes a look-alike "‹". Nothing is deleted, so pieces
+ * cannot re-form a tag (<pas<passage>sage>), and the scan is linear (no backtracking on long input).
+ */
+const FENCE_OPEN = /<(?=[\s/]*(?:user_message|knowledge|passage|tool_result))/gi;
+const fence = (s) => String(s ?? '').replace(FENCE_OPEN, '\u2039');
 
 function systemPrompt({ role, passages, ticketRef }) {
   const tools = toolsFor(role).map((t) => `- ${t.name}: ${t.description}`).join('\n');

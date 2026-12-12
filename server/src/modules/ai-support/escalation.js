@@ -140,8 +140,9 @@ async function escalate(ctx, conversationId, { category, note } = {}) {
     const summary = conv.handoff?.summary || null;
     const description = await transcript(conv, { note: cleanNote, summary });
 
+    // $eq: each value is matched as a plain value, never read as a query operator.
     const recent = await SupportTicket.findOne({
-      'raisedBy.kind': ctx.role, 'raisedBy.id': ctx.sub, source: 'ai_assistant', category: cat,
+      'raisedBy.kind': { $eq: ctx.role }, 'raisedBy.id': { $eq: ctx.sub }, source: 'ai_assistant', category: { $eq: cat },
       status: { $nin: CLOSED }, createdAt: { $gte: new Date(Date.now() - REUSE_WINDOW_MS) },
     }).sort({ createdAt: -1 }).select(TICKET_FIELDS).lean();
     // Reused only if it is still open when the transcript is written into it; closed meanwhile: a new one.
