@@ -28,8 +28,8 @@ import { spacing } from '../theme/spacing';
 import { STATUS } from './ticketMeta';
 // The same chat rules as the websites (shared/src/support/assistantChat.js, synced by tools/sync-api-hooks.js).
 import {
-  AWAIT_MAX_MS, answeredSince, latestConversation, mergeMessages, newClientMessageId, pollInterval, questionBefore,
-  sendRefusal, ticketOpen as isTicketOpen, unconfirmed,
+  AWAIT_MAX_MS, answeredSince, awaitingTurn, canSend, foldEarlier, foldLatest, latestConversation, mergeMessages, newClientMessageId,
+  pollInterval, questionBefore, sendRefusal, teamHasChat, ticketOpen as isTicketOpen, unconfirmed,
 } from '@zappy/core/shared/assistantChat';
 
 type Kind = 'text' | 'answer' | 'clarify' | 'escalation_offer' | 'ticket' | 'unavailable' | 'notice' | 'team_reply';
@@ -38,9 +38,13 @@ interface Msg {
   _id: string; role: 'user' | 'assistant' | 'team'; kind: Kind; text: string; redacted?: boolean;
   sources?: { id: string; title: string }[]; ticket?: { id: string; reference: string; reused?: boolean } | null;
   retryable?: boolean; clientMessageId?: string | null; createdAt: string;
+  // The person's message: 'processing' while its answer is still coming, 'failed' when it could not be answered.
+  turn?: 'processing' | 'completed' | 'failed' | null;
+  // A notice the person can act on: their ticket closed before their message reached the team.
+  action?: 'ticket_closed' | null;
 }
 interface Conversation {
-  _id: string; title: string; lastMessageAt: string; status?: string; handoff?: { state: string };
+  _id: string; title: string; lastMessageAt: string; status?: string; handoff?: { state: string; team?: boolean };
   ticket?: { id: string; reference: string; status: string | null } | null;
 }
 /** A message the person sent that has no server copy yet. */
@@ -71,6 +75,8 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   // team's first reply and the takeover itself show without a tap; faster once the team has it,
   // and fastest while a retried message is still being answered (assistantChat.pollInterval).
   const [awaiting, setAwaiting] = useState<{ conversationId: string; after: string } | null>(null);
+  // A message the server still reports as being answered: keep polling fast until it reaches a final state.
+  const [processing, setProcessing] = useState(false);
   const [handoffState, setHandoffState] = useState('none');
   const [appActive, setAppActive] = useState(AppState.currentState === 'active');
   useEffect(() => {
@@ -81,13 +87,15 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   const { data, isFetching, isError, refetch, fulfilledTimeStamp } = useAiSupportConversationQuery(conversationId, {
     skip: !conversationId,
     pollingInterval: pollInterval({
-      conversationId, visible: appActive, awaiting: Boolean(awaiting && awaiting.conversationId === conversationId), handoffState, status: convStatus,
+      conversationId, visible: appActive, awaiting: processing || Boolean(awaiting && awaiting.conversationId === conversationId), handoffState, status: convStatus,
     }),
   });
   // Earlier pages ("Load earlier messages"): the server sends the latest page first, with a cursor to the one before.
   const [loadEarlier, { isFetching: loadingEarlier }] = useLazyAiSupportEarlierMessagesQuery();
-  const [earlier, setEarlier] = useState<Msg[]>([]);
-  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  // What is shown is ONE gap-free run of the conversation (assistantChat foldLatest/foldEarlier): a moving
+  // latest page never leaves a hole between what was read before and what is read now.
+  const [win, setWin] = useState<{ window: Msg[]; cursor: string | null }>({ window: [], cursor: null });
+  const olderCursor = win.cursor;
   const prepending = useRef(false);
   const [start] = useStartAiSupportConversationMutation();
   const [sendMessage] = useSendAiSupportMessageMutation();
@@ -116,18 +124,26 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   const createdHere = useRef<string | null>(null);
   useEffect(() => {
     if (conversationId && conversationId === createdHere.current) { createdHere.current = null; return; }
-    setExtra([]); setPending([]); setConvOverride(null); setAwaiting(null); setEarlier([]); setOlderCursor(null);
+    setExtra([]); setPending([]); setConvOverride(null); setAwaiting(null);
   }, [conversationId]);
-  // Until an earlier page is loaded, the cursor to it is the latest page's.
-  useEffect(() => { if (!earlier.length) setOlderCursor(data?.page?.hasMore ? data.page.before : null); }, [data?.page?.hasMore, data?.page?.before, earlier.length]);
+  useEffect(() => { setWin({ window: [], cursor: null }); }, [conversationId]);
+  // Only this conversation's page: while a switch is loading, the previous result is still `data`.
+  useEffect(() => {
+    if (data && String(data.conversation?._id) === String(conversationId)) setWin((w) => foldLatest(w, data));
+  }, [data, conversationId]);
 
-  const conversation: Conversation | null = convOverride || data?.conversation || null;
-  // Taken over by a team member? Whichever the server said last: a fetch (polls included) or a send's reply.
+  // Whichever the server said last: a fetch (polls included) or a send's reply. Used for everything shown
+  // (the ticket strip, the takeover, the ticket button), so a ticket closed by the team shows without a reload.
   const latest: Conversation | null = latestConversation({ fetched: data?.conversation || null, fetchedAt: fulfilledTimeStamp || 0, override: convOverride, overrideAt: overrideAt.current });
-  const humanActive = latest?.handoff?.state === 'human_active';
+  const conversation = latest;
+  const humanActive = teamHasChat(latest?.handoff?.state);
+  // Talking to the team never needs the AI: a chat the team has can always be written in (the server checks again).
+  const writable = canSend({ enabled: Boolean(status?.enabled), handoffState: latest?.handoff?.state });
   useEffect(() => { setHandoffState(latest?.handoff?.state || 'none'); setConvStatus(latest?.status || 'open'); }, [latest?.handoff?.state, latest?.status]);
   // Earlier pages, the latest page (polled) and what sends returned: each message once, in the server's order.
-  const messages: Msg[] = useMemo(() => mergeMessages(earlier, data?.messages, extra), [earlier, data?.messages, extra]);
+  const messages: Msg[] = useMemo(() => mergeMessages(win.window, extra), [win.window, extra]);
+  const stillAnswering = awaitingTurn(messages);
+  useEffect(() => { setProcessing(stillAnswering); }, [stillAnswering]);
   // Stop the fast poll once the reply is here, or after AWAIT_MAX_MS (the server's own turn limit is shorter).
   useEffect(() => {
     if (!awaiting) return undefined;
@@ -145,8 +161,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
       const res = await loadEarlier({ id, before: olderCursor }).unwrap();
       if (active.current !== id) return;
       prepending.current = true;
-      setEarlier((e) => mergeMessages(res.messages, e));
-      setOlderCursor(res.page?.hasMore ? res.page.before : null);
+      setWin((w) => foldEarlier(w, res));
     } catch (err) { toast.error(errText(err, t('assistant.earlierFailed', 'Could not load earlier messages. Try again.'))); }
   }
   const back = () => (router.canGoBack() ? router.back() : router.replace(home as never));
@@ -164,7 +179,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
 
   async function send(body: string, clientMessageId = newId()) {
     const value = body.trim();
-    if (!value || sending.current) return;
+    if (!value || sending.current || !writable) return;
     sending.current = true;
     setBusy(true);
     try {
@@ -249,11 +264,28 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
     }
     const m = item;
     if (m.role === 'user') {
+      // Not answered: sent again with the SAME id, so the server finishes it instead of answering twice.
+      const notAnswered = m.turn === 'failed';
       return (
-        <View style={[styles.bubble, styles.me]}>
+        <Pressable onPress={notAnswered ? () => send(m.text, m.clientMessageId || newId()) : undefined} disabled={!notAnswered || busy}
+          accessibilityRole={notAnswered ? 'button' : undefined} accessibilityLabel={notAnswered ? t('assistant.notAnsweredA11y', 'Not answered. Tap to try again') : undefined}
+          style={[styles.bubble, styles.me, notAnswered && styles.meFailed]}>
           <Text variant="bodySmall" color="#fff">{m.text}</Text>
           {m.redacted ? <Text variant="caption" color="rgba(255,255,255,0.7)">{t('assistant.redacted', 'Sensitive details were removed before saving')}</Text> : null}
-          <Text variant="caption" color="rgba(255,255,255,0.55)">{time(m.createdAt)}</Text>
+          <Text variant="caption" color="rgba(255,255,255,0.55)">
+            {time(m.createdAt)}{m.turn === 'processing' ? ` · ${t('assistant.answering', 'Answering…')}` : ''}{notAnswered ? ` · ${t('assistant.notAnswered', 'Not answered · tap to retry')}` : ''}
+          </Text>
+        </Pressable>
+      );
+    }
+    if (m.kind === 'notice' && m.action === 'ticket_closed') {
+      return (
+        <View style={styles.closedCard} accessibilityLiveRegion="polite">
+          <Text variant="caption" weight="bold" color={accent[700]}>{m.text}</Text>
+          <View style={styles.inline}>
+            {m.ticket?.id ? <Button label={`${t('assistant.openTicket', 'Open')} ${m.ticket.reference}`} size="small" variant="outline" onPress={() => openTicket(m.ticket!.id)} /> : null}
+            {ticketButton}
+          </View>
         </View>
       );
     }
@@ -350,7 +382,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
                 <Text variant="caption" weight="black" color={zappy[700]}>{t('assistant.aiBadge', 'YOU ARE CHATTING WITH AN AI')}</Text>
               </View>
               <Text variant="caption" color={ink[500]}>{status?.disclosure || t('assistant.disclosure', 'I\'m the ZappyOne Assistant, an AI. I can explain how ZappyOne works, check your own bookings and raise a ticket with the team. I can\'t issue refunds or make account decisions.')}</Text>
-              {status && !status.enabled && !blocked ? (
+              {status && !status.enabled && !blocked && !humanActive ? (
                 <View style={styles.offRow} accessibilityLiveRegion="polite">
                   <View style={styles.inline}>
                     <AlertCircle size={12} color={accent[700]} />
@@ -362,7 +394,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
             </View>
             </View>
           )}
-          ListFooterComponent={busy ? (
+          ListFooterComponent={busy || stillAnswering ? (
             <View style={[styles.bubble, styles.them, styles.typing]} accessibilityLiveRegion="polite" accessibilityLabel={t('assistant.typing', 'The assistant is writing…')}>
               <ActivityIndicator size="small" color={zappy[600]} />
               <Text variant="caption" color={ink[500]}>{t('assistant.typing', 'The assistant is writing…')}</Text>
@@ -386,7 +418,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
         </View>
       ) : null}
 
-      {!rows.length && suggestions.length ? (
+      {!rows.length && suggestions.length && !humanActive && status?.enabled ? (
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.suggestions} keyboardShouldPersistTaps="handled">
           {/* "Talk to the support team" goes through the server's triage, which offers the ticket without the model. */}
           {suggestions.map((s) => <Chip key={s} label={s} onPress={() => send(s)} />)}
@@ -394,10 +426,11 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
       ) : null}
 
       <View style={[styles.composer, { paddingBottom: insets.bottom + spacing.sm }]}>
-        <TextInput value={text} onChangeText={setText} placeholder={t('assistant.placeholder', 'Ask about a booking, payment or your account…')} placeholderTextColor={ink[400]}
-          multiline maxLength={1000} style={styles.input} accessibilityLabel={t('assistant.input', 'Message the assistant')} />
-        <Pressable onPress={submit} disabled={busy || !text.trim()} accessibilityRole="button" accessibilityLabel={t('assistant.send', 'Send')}
-          accessibilityState={{ disabled: busy || !text.trim(), busy }} style={[styles.send, (busy || !text.trim()) && styles.dim]}>
+        <TextInput value={text} onChangeText={setText} editable={writable} placeholderTextColor={ink[400]}
+          placeholder={humanActive ? t('assistant.placeholderTeam', 'Write to the ZappyOne team…') : writable ? t('assistant.placeholder', 'Ask about a booking, payment or your account…') : t('assistant.placeholderOff', 'The assistant is not available. Raise a ticket instead.')}
+          multiline maxLength={1000} style={styles.input} accessibilityLabel={humanActive ? t('assistant.inputTeam', 'Message the ZappyOne team') : t('assistant.input', 'Message the assistant')} />
+        <Pressable onPress={submit} disabled={busy || !text.trim() || !writable} accessibilityRole="button" accessibilityLabel={t('assistant.send', 'Send')}
+          accessibilityState={{ disabled: busy || !text.trim() || !writable, busy }} style={[styles.send, (busy || !text.trim() || !writable) && styles.dim]}>
           {busy ? <ActivityIndicator size="small" color="#fff" /> : <Send size={15} color="#fff" />}
         </Pressable>
       </View>
@@ -436,6 +469,7 @@ const styles = StyleSheet.create({
   typing: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm },
   notice: { alignSelf: 'center', textAlign: 'center', paddingHorizontal: spacing.lg },
   team: { borderLeftWidth: 3, borderLeftColor: success[600] },
+  closedCard: { gap: spacing.sm, padding: spacing.md, borderRadius: radius.medium, backgroundColor: accent[50] },
   ticketCard: { flexDirection: 'row', alignItems: 'flex-start', gap: spacing.sm, padding: spacing.md, borderRadius: radius.medium, backgroundColor: success[50] },
   ticketStrip: { flexDirection: 'row', alignItems: 'center', gap: 6, marginHorizontal: spacing.base, marginTop: spacing.sm, paddingHorizontal: spacing.md, paddingVertical: 8, borderRadius: radius.medium, backgroundColor: zappy[50] },
   suggestions: { gap: spacing.sm, paddingHorizontal: spacing.base, paddingBottom: spacing.sm },

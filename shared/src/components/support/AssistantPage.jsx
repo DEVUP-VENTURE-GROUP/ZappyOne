@@ -14,11 +14,13 @@ import {
  * customer's conversations can never appear in a ServicePro account or the other way round.
  *
  * Nothing here calls a model: the server decides. While the assistant is switched off (/status
- * enabled: false) the composer is closed and "Raise a ticket" stays available.
+ * enabled: false) the composer is closed and "Raise a ticket" stays available, EXCEPT in a chat the
+ * ZappyOne team has taken over: messages to the team never need the AI, so it stays open there
+ * (the server routes them to the ticket and checks the takeover itself on every send).
  */
 export default function AssistantPage({ backTo = '/support', ticketsPath = '/support' }) {
   const nav = useNavigate();
-  const { status, statusFailed, enabled, conversations, listLoading, chat, feed, actions, loadingConversation, loadFailed } = useAssistantChat();
+  const { status, statusFailed, enabled, writable, conversations, listLoading, chat, feed, actions, loadingConversation, loadFailed } = useAssistantChat();
   const [showHistory, setShowHistory] = useState(false);
   const endRef = useRef(null);
   const { rows } = feed;
@@ -32,8 +34,8 @@ export default function AssistantPage({ backTo = '/support', ticketsPath = '/sup
   const openTicket = (id) => nav(`${ticketsPath}?ticket=${id}`);
   const open = (id) => { chat.open(id); setShowHistory(false); actions.setBlocked(null); };
   const ticketButton = isTicketOpen(feed.conversation) ? null : <TicketButton busy={actions.escalating} onClick={actions.raiseTicket} />;
-  const unavailable = (statusFailed || (status && !enabled)) && !actions.blocked;
-  const suggestions = !rows.length && enabled ? status?.suggestions || [] : [];
+  const unavailable = (statusFailed || (status && !enabled)) && !actions.blocked && !feed.humanActive;
+  const suggestions = !rows.length && enabled && !feed.humanActive ? status?.suggestions || [] : [];
 
   return (
     <div className="min-h-screen bg-[#F9FAFB] flex flex-col">
@@ -51,11 +53,11 @@ export default function AssistantPage({ backTo = '/support', ticketsPath = '/sup
                   onOpenTicket={openTicket} ticketButton={ticketButton} />
               ))}
             </ChatState>
-            <Writing show={actions.busy} />
+            <Writing show={actions.busy || feed.stillAnswering} />
             <div ref={endRef} />
           </div>
           <ChatNotices teamAnswering={feed.humanActive} blocked={actions.blocked} ticketButton={ticketButton} suggestions={suggestions} onSuggest={actions.send} />
-          <Composer text={actions.text} onText={actions.setText} onSubmit={actions.submit} busy={actions.busy} enabled={enabled} />
+          <Composer text={actions.text} onText={actions.setText} onSubmit={actions.submit} busy={actions.busy} enabled={writable} team={feed.humanActive} />
         </main>
       </div>
     </div>

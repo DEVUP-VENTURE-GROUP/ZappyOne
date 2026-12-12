@@ -84,3 +84,56 @@ test('error code and text come from the server body, with a fallback', async () 
   assert.equal(errorCode({ status: 'FETCH_ERROR' }), null);
   assert.equal(errorText({ data: { error: '  ' } }, 'Not sent.'), 'Not sent.');
 });
+
+// ── Release blockers 4 and 5, and gap-free paging (the same rules run in the phone apps: mobile/packages/core/shared) ──
+import { TEAM_STATES, teamHasChat, canSend, awaitingTurn, turnFailed, foldLatest, foldEarlier } from './assistantChat.js';
+
+test('the team\'s chat can always be written in, AI on or off; otherwise only while the assistant is on', () => {
+  assert.deepEqual(TEAM_STATES, ['human_active', 'handing_back']);
+  assert.equal(canSend({ enabled: false, handoffState: 'none' }), false, 'AI off, no takeover: closed');
+  assert.equal(canSend({ enabled: false, handoffState: 'ticket_open' }), false, 'a ticket alone is not a takeover');
+  assert.equal(canSend({ enabled: false, handoffState: 'human_active' }), true, 'AI off, team has it: open');
+  assert.equal(canSend({ enabled: false, handoffState: 'handing_back' }), true, 'still with the team while handing back');
+  assert.equal(canSend({ enabled: true, handoffState: 'human_active' }), true);
+  assert.equal(canSend({ enabled: true, handoffState: 'none' }), true);
+  assert.equal(teamHasChat(undefined), false);
+  assert.equal(answeringState({ enabled: false, handoffState: 'handing_back' }), 'team');
+  assert.equal(pollInterval({ conversationId: 'c1', handoffState: 'handing_back' }), POLL_MS.team);
+});
+
+test('a message still being answered keeps the chat waiting until the server reports a final state', () => {
+  const u = (turn) => ({ _id: `u-${turn}`, role: 'user', turn, createdAt: new Date(0).toISOString() });
+  assert.equal(awaitingTurn([u('completed')]), false);
+  assert.equal(awaitingTurn([u('completed'), u('processing')]), true);
+  assert.equal(awaitingTurn([u('failed')]), false, 'failed is final: offer a retry, stop waiting');
+  assert.equal(awaitingTurn([{ role: 'assistant', turn: 'processing' }]), false, 'only the person\'s messages have turns');
+  assert.equal(turnFailed(u('failed')), true);
+  assert.equal(turnFailed(u('processing')), false);
+  assert.equal(sendRefusal('TURN_FAILED').action, 'giveBack');
+});
+
+test('a moving latest page never leaves a hole: overlapping pages merge; a jump restarts the run with its own cursor', () => {
+  const at = (i) => m(`m${String(i).padStart(3, '0')}`, Date.UTC(2026, 0, 1) + i * 1000);
+  const page = (from, to, hasMore, before) => ({ messages: Array.from({ length: to - from }, (_, k) => at(from + k)), page: { hasMore, before } });
+  let s = foldLatest({ window: [], cursor: null }, page(100, 200, true, 'c100'));
+  assert.equal(s.window.length, 100);
+  assert.equal(s.cursor, 'c100');
+  s = foldEarlier(s, page(0, 100, false, null));
+  assert.equal(s.window.length, 200);
+  assert.equal(s.cursor, null);
+  // 30 new messages: the latest page moved (130..230) but still overlaps: nothing between disappears.
+  s = foldLatest(s, page(130, 230, true, 'c130'));
+  assert.equal(s.window.length, 230);
+  assert.deepEqual(s.window.map((x) => x._id), Array.from({ length: 230 }, (_, i) => at(i)._id));
+  assert.equal(s.cursor, null, 'the run still starts at the beginning');
+  // 150 more arrived between two reads (more than a page): the run restarts at the fresh page, never shows a gap.
+  s = foldLatest(s, page(280, 380, true, 'c280'));
+  assert.equal(s.window[0]._id, at(280)._id);
+  assert.equal(s.window.length, 100);
+  assert.equal(s.cursor, 'c280', 'earlier messages walk back from the fresh page');
+  s = foldEarlier(s, page(180, 280, true, 'c180'));
+  assert.deepEqual(s.window.map((x) => x._id), Array.from({ length: 200 }, (_, i) => at(180 + i)._id));
+  assert.equal(s.cursor, 'c180');
+  // A short conversation fits one page: nothing before it.
+  assert.equal(foldLatest({ window: [at(0)], cursor: null }, page(0, 3, false, null)).cursor, null);
+});

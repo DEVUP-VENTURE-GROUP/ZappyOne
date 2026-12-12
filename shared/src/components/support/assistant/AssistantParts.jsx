@@ -37,7 +37,7 @@ export function AssistantHeader({ onBack, showHistory, onToggleHistory, onNew })
 }
 
 function ConversationItem({ c, current, onPick }) {
-  const team = c.handoff?.state === 'human_active' ? ' · Team answering' : '';
+  const team = c.handoff?.team || c.handoff?.state === 'human_active' ? ' · Team answering' : '';
   const ticket = c.ticket ? ` · Ticket ${c.ticket.reference}` : '';
   return (
     <li>
@@ -170,14 +170,24 @@ export function ChatNotices({ teamAnswering, blocked, ticketButton, suggestions,
   );
 }
 
-/** The message box. Closed while the assistant is switched off; Enter sends, Shift+Enter is a new line. */
-export function Composer({ text, onText, onSubmit, busy, enabled }) {
+const PLACEHOLDER = {
+  team: 'Write to the ZappyOne team…',
+  assistant: 'Ask about a booking, payment or your account…',
+  closed: 'The assistant is not available. Raise a ticket instead.',
+};
+
+/**
+ * The message box. Open while the assistant is on, and always while the ZappyOne team has the chat (that
+ * never needs the AI); closed otherwise. Enter sends, Shift+Enter is a new line.
+ */
+export function Composer({ text, onText, onSubmit, busy, enabled, team = false }) {
+  const mode = team ? 'team' : enabled ? 'assistant' : 'closed';
   return (
     <form onSubmit={onSubmit} className="sticky bottom-0 flex items-end gap-2 border-t border-slate-100 bg-white px-4 py-3 md:rounded-b-2xl">
       <textarea value={text} onChange={(e) => onText(e.target.value)} rows={1} maxLength={1000} disabled={!enabled}
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) onSubmit(e); }}
-        placeholder={enabled ? 'Ask about a booking, payment or your account…' : 'The assistant is not available. Raise a ticket instead.'}
-        aria-label="Message the assistant"
+        placeholder={PLACEHOLDER[mode]}
+        aria-label={team ? 'Message the ZappyOne team' : 'Message the assistant'}
         className="flex-1 resize-none max-h-32 min-h-[44px] rounded-xl border border-slate-200 px-3 py-2.5 text-sm outline-none focus:ring-2 focus:ring-zappy-500 disabled:bg-slate-50" />
       <button type="submit" disabled={busy || !text.trim() || !enabled} aria-label="Send"
         className="w-11 h-11 rounded-xl bg-slate-900 text-white flex items-center justify-center disabled:opacity-40">

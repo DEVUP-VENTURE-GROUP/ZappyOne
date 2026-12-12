@@ -32,7 +32,8 @@ function AssistantTranscript({ ticketId, ticketStatus }) {
   const [actionError, setActionError] = useState(null);
   const conversations = data?.conversations || [];
   const stateOf = (c) => states[c._id] || c.handoff?.state || 'none';
-  const anyHuman = conversations.some(({ conversation }) => stateOf(conversation) === 'human_active');
+  // 'handing_back': the hand-back is still copying the team's last replies into the chat; it stays with the team until done.
+  const anyHuman = conversations.some(({ conversation }) => ['human_active', 'handing_back'].includes(stateOf(conversation)));
   const busy = takeoverState.isLoading || releaseState.isLoading;
   async function act(fn) {
     setActionError(null);

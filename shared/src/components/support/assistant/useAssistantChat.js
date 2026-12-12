@@ -6,8 +6,8 @@ import {
   useStartAiSupportConversationMutation, useSendAiSupportMessageMutation, useEscalateAiSupportMutation,
 } from '../../../services/api';
 import {
-  AWAIT_MAX_MS, answeredSince, errorCode, errorText, latestConversation, mergeMessages, newClientMessageId, pollInterval,
-  questionBefore, sendRefusal, unconfirmed,
+  AWAIT_MAX_MS, answeredSince, awaitingTurn, canSend, errorCode, errorText, foldEarlier, foldLatest, latestConversation, mergeMessages,
+  newClientMessageId, pollInterval, questionBefore, sendRefusal, teamHasChat, unconfirmed,
 } from '../../../support/assistantChat';
 
 /**
@@ -51,14 +51,29 @@ function useOpenConversation(conversations, listLoading) {
   return { conversationId, picked, open };
 }
 
-/** The server's state of whether the chat waits for an answer, and the conversation's handover and status, for polling. */
+/**
+ * The server's state of whether the chat waits for an answer (a pending send, or a message the server still
+ * reports as 'processing'), and the conversation's handover and status, for polling.
+ */
 function usePollState(conversationId, visible) {
   const [awaiting, setAwaiting] = useState(null); // { conversationId, after }
+  const [processing, setProcessing] = useState(false);
   const [handoffState, setHandoffState] = useState('none');
   const [convStatus, setConvStatus] = useState('open');
-  const waiting = Boolean(awaiting) && awaiting.conversationId === conversationId;
+  const waiting = processing || (Boolean(awaiting) && awaiting.conversationId === conversationId);
   const interval = pollInterval({ conversationId, visible, awaiting: waiting, handoffState, status: convStatus });
-  return { awaiting, setAwaiting, setHandoffState, setConvStatus, interval };
+  return { awaiting, setAwaiting, setProcessing, setHandoffState, setConvStatus, interval };
+}
+
+/** The messages on screen as one gap-free run (assistantChat foldLatest/foldEarlier), fed by the polled latest page. */
+function useMessageWindow(conversationId, data) {
+  const [win, setWin] = useState({ window: [], cursor: null });
+  useEffect(() => { setWin({ window: [], cursor: null }); }, [conversationId]);
+  useEffect(() => {
+    // Only this conversation's page: while a switch is loading, the previous result is still `data`.
+    if (data && String(data.conversation?._id) === String(conversationId)) setWin((w) => foldLatest(w, data));
+  }, [data, conversationId]);
+  return { win, prepend: (res) => setWin((w) => foldEarlier(w, res)) };
 }
 
 /** The open conversation: the server's latest page, earlier pages loaded on request, and what this screen added since. */
@@ -66,25 +81,20 @@ function useConversationFeed(conversationId, visible) {
   const poll = usePollState(conversationId, visible);
   const query = useAiSupportConversationQuery(conversationId, { skip: !conversationId, pollingInterval: poll.interval });
   const { data, fulfilledTimeStamp } = query;
-  const [earlier, setEarlier] = useState([]);
-  const [olderCursor, setOlderCursor] = useState(null);
+  const shown = useMessageWindow(conversationId, data);
   const [extra, setExtra] = useState([]);
   const [pending, setPending] = useState([]);
   const [override, setOverrideState] = useState(null);
   const overrideAt = useRef(0);
   const createdHere = useRef(null);
   const setOverride = (c) => { overrideAt.current = c ? Date.now() : 0; setOverrideState(c); };
-  const { setAwaiting, setHandoffState, setConvStatus, awaiting } = poll;
+  const { setAwaiting, setProcessing, setHandoffState, setConvStatus, awaiting } = poll;
 
   // Switching conversations clears what this screen added; the one just created mid-send keeps it (once).
   useEffect(() => {
     if (conversationId && conversationId === createdHere.current) { createdHere.current = null; return; }
-    setExtra([]); setPending([]); setOverride(null); setAwaiting(null); setEarlier([]); setOlderCursor(null);
+    setExtra([]); setPending([]); setOverride(null); setAwaiting(null);
   }, [conversationId, setAwaiting]); // setAwaiting is a stable state setter: this runs when the conversation changes
-  const page = data?.page;
-  useEffect(() => {
-    if (!earlier.length) setOlderCursor(page?.hasMore ? page.before : null);
-  }, [page?.hasMore, page?.before, earlier.length]);
 
   const fetched = data?.conversation || null;
   const latest = latestConversation({ fetched, fetchedAt: fulfilledTimeStamp || 0, override, overrideAt: overrideAt.current });
@@ -92,7 +102,9 @@ function useConversationFeed(conversationId, visible) {
   const status = latest?.status || 'open';
   useEffect(() => { setHandoffState(handoff); setConvStatus(status); }, [handoff, status, setHandoffState, setConvStatus]);
 
-  const messages = useMemo(() => mergeMessages(earlier, data?.messages, extra), [earlier, data?.messages, extra]);
+  const messages = useMemo(() => mergeMessages(shown.win.window, extra), [shown.win.window, extra]);
+  const stillAnswering = awaitingTurn(messages);
+  useEffect(() => { setProcessing(stillAnswering); }, [stillAnswering, setProcessing]);
   useEffect(() => {
     if (!awaiting) return undefined;
     if (answeredSince(messages, awaiting.after)) { setAwaiting(null); return undefined; }
@@ -103,11 +115,14 @@ function useConversationFeed(conversationId, visible) {
   const dropPending = (cmid) => setPending((p) => p.filter((x) => x.clientMessageId !== cmid));
   return {
     query,
-    conversation: override || fetched,
-    humanActive: handoff === 'human_active',
+    // Whichever the server said last (a poll or a send), so a ticket closed or a takeover shows without a reload.
+    conversation: latest,
+    handoffState: handoff,
+    humanActive: teamHasChat(handoff),
+    stillAnswering,
     messages,
     rows: [...messages, ...unconfirmed(messages, pending)],
-    olderCursor,
+    olderCursor: shown.win.cursor,
     createdHere,
     addPending: (cmid, text) => setPending((p) => [...p.filter((x) => x.clientMessageId !== cmid), { clientMessageId: cmid, text, failed: false, at: new Date().toISOString() }]),
     dropPending,
@@ -122,15 +137,12 @@ function useConversationFeed(conversationId, visible) {
     /** A ticket raised (or a note added): show its card and the updated conversation. */
     escalated(res) { setExtra((x) => [...x, res.message]); setOverride(res.conversation); },
     /** An earlier page: put it before what is shown, and remember where the next one starts. */
-    prepend(res) {
-      setEarlier((x) => mergeMessages(res.messages, x));
-      setOlderCursor(res.page?.hasMore ? res.page.before : null);
-    },
+    prepend: shown.prepend,
   };
 }
 
 /** Sending, retrying, raising a ticket and loading earlier messages. Synchronous guards stop double clicks. */
-function useChatActions({ enabled, chat, feed }) {
+function useChatActions({ writable, chat, feed }) {
   const [start] = useStartAiSupportConversationMutation();
   const [sendMessage] = useSendAiSupportMessageMutation();
   const [escalate, { isLoading: escalating }] = useEscalateAiSupportMutation();
@@ -181,7 +193,7 @@ function useChatActions({ enabled, chat, feed }) {
 
   async function send(body, cmid = newClientMessageId()) {
     const value = String(body || '').trim();
-    if (!value || sending.current || !enabled) return;
+    if (!value || sending.current || !writable) return;
     sending.current = true;
     setBusy(true);
     try {
@@ -245,11 +257,13 @@ export function useAssistantChat() {
   const chat = useOpenConversation(conversations, listLoading);
   const feed = useConversationFeed(chat.conversationId, visible);
   const enabled = Boolean(status?.enabled);
-  const actions = useChatActions({ enabled, chat, feed });
+  // A chat the team has can always be written in, AI on or off; the server checks again on every send.
+  const writable = canSend({ enabled, handoffState: feed.handoffState });
+  const actions = useChatActions({ writable, chat, feed });
   const { data, isFetching, isError } = feed.query;
   const hasId = Boolean(chat.conversationId);
   return {
-    status, statusFailed, enabled, conversations, listLoading, chat, feed, actions,
+    status, statusFailed, enabled, writable, conversations, listLoading, chat, feed, actions,
     loadingConversation: !chat.picked || (hasId && !data && isFetching),
     loadFailed: hasId && !data && isError && !isFetching,
   };

@@ -21,13 +21,39 @@ function PendingRow({ m, onRetrySend }) {
   );
 }
 
-function UserRow({ m }) {
+/** The person's saved message, and where its answer is: still coming, or not answered (send it again, same id: never doubled). */
+function UserRow({ m, busy, onRetrySend }) {
+  const failed = m.turn === 'failed';
   return (
-    <div className="flex justify-end">
-      <div className="max-w-[85%] rounded-2xl bg-slate-900 px-3.5 py-2.5 text-sm text-white">
+    <div className="flex flex-col items-end gap-1">
+      <div className={`max-w-[85%] rounded-2xl px-3.5 py-2.5 text-sm text-white ${failed ? 'bg-red-600' : 'bg-slate-900'}`}>
         <p className="whitespace-pre-wrap">{m.text}</p>
         {m.redacted ? <p className="text-[11px] text-white/70">{REDACTED}</p> : null}
-        <p className="text-[11px] text-white/55">{time(m.createdAt)}</p>
+        <p className="text-[11px] text-white/55">{time(m.createdAt)}{m.turn === 'processing' ? ' · Answering…' : ''}</p>
+      </div>
+      {failed ? (
+        <button type="button" onClick={() => onRetrySend(m.text, m.clientMessageId)} disabled={busy}
+          className="inline-flex items-center gap-1 text-xs font-bold text-red-700 ring-1 ring-red-200 rounded-xl px-3 py-1.5">
+          <RotateCcw size={12} /> Not answered · Try again
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** A system line; one the person can act on (their ticket closed before their message reached the team) carries its actions. */
+function NoticeRow({ m, onOpenTicket, ticketButton }) {
+  if (m.action !== 'ticket_closed') return <p className="text-center text-xs text-slate-500 px-6">{m.text}</p>;
+  return (
+    <div className="rounded-xl bg-amber-50 p-3 space-y-2" role="status">
+      <p className="text-xs font-bold text-amber-800">{m.text}</p>
+      <div className="flex flex-wrap gap-2">
+        {m.ticket?.id ? (
+          <button type="button" onClick={() => onOpenTicket(m.ticket.id)} className="text-xs font-bold text-amber-800 ring-1 ring-amber-300 rounded-lg px-2.5 py-1">
+            Open ticket {m.ticket.reference}
+          </button>
+        ) : null}
+        {ticketButton}
       </div>
     </div>
   );
@@ -93,8 +119,8 @@ export default function MessageRow(props) {
   const { m } = props;
   switch (rowOf(m)) {
     case 'pending': return <PendingRow m={m} onRetrySend={props.onRetrySend} />;
-    case 'user': return <UserRow m={m} />;
-    case 'notice': return <p className="text-center text-xs text-slate-500 px-6">{m.text}</p>;
+    case 'user': return <UserRow m={m} busy={props.busy} onRetrySend={props.onRetrySend} />;
+    case 'notice': return <NoticeRow m={m} onOpenTicket={props.onOpenTicket} ticketButton={props.ticketButton} />;
     case 'team': return <TeamRow m={m} />;
     case 'ticket': return <TicketRow m={m} onOpenTicket={props.onOpenTicket} />;
     default: return <AssistantRow m={m} busy={props.busy} onTryAgain={props.onTryAgain} ticketButton={props.ticketButton} />;
