@@ -9,12 +9,12 @@
  * connection never posts the message twice.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
+import { ActivityIndicator, AppState, FlatList, KeyboardAvoidingView, Pressable, ScrollView, StyleSheet, TextInput, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { AlertCircle, BookOpen, CheckCircle2, Headphones, History, Plus, RotateCcw, Send, ShieldCheck, Sparkles, Ticket } from 'lucide-react-native';
 import {
-  useAiSupportConversationQuery, useAiSupportConversationsQuery, useAiSupportStatusQuery,
+  useAiSupportConversationQuery, useAiSupportConversationsQuery, useAiSupportStatusQuery, useLazyAiSupportEarlierMessagesQuery,
   useEscalateAiSupportMutation, useSendAiSupportMessageMutation, useStartAiSupportConversationMutation,
   getApiErrorCode,
 } from '@zappy/core/api';
@@ -26,6 +26,11 @@ import { accent, colors, danger, ink, slate, success, zappy } from '../theme/col
 import { radius } from '../theme/radius';
 import { spacing } from '../theme/spacing';
 import { STATUS } from './ticketMeta';
+// The same chat rules as the websites (shared/src/support/assistantChat.js, synced by tools/sync-api-hooks.js).
+import {
+  AWAIT_MAX_MS, answeredSince, latestConversation, mergeMessages, newClientMessageId, pollInterval, questionBefore,
+  sendRefusal, ticketOpen as isTicketOpen, unconfirmed,
+} from '@zappy/core/shared/assistantChat';
 
 type Kind = 'text' | 'answer' | 'clarify' | 'escalation_offer' | 'ticket' | 'unavailable' | 'notice' | 'team_reply';
 // team: a person at ZappyOne who has taken over the chat (their ticket replies, copied in by the server).
@@ -35,13 +40,13 @@ interface Msg {
   retryable?: boolean; clientMessageId?: string | null; createdAt: string;
 }
 interface Conversation {
-  _id: string; title: string; lastMessageAt: string; handoff?: { state: string };
+  _id: string; title: string; lastMessageAt: string; status?: string; handoff?: { state: string };
   ticket?: { id: string; reference: string; status: string | null } | null;
 }
 /** A message the person sent that has no server copy yet. */
 interface Pending { clientMessageId: string; text: string; failed: boolean; at: string }
 
-const newId = () => `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+const newId = () => newClientMessageId();
 const time = (iso: string) => new Date(iso).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' });
 const day = (iso: string) => new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
@@ -61,15 +66,29 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
     if (!picked && !listLoading) { setConversationId(conversations[0]?._id || null); setPicked(true); }
   }, [picked, listLoading, conversations]);
 
-  // A retried send can find its message still being answered on the server: the screen then polls
-  // this conversation (RTK stops polling on unmount and on change) until the reply lands, at most 30 s.
-  // While a team member has taken over, it polls every 15 s so their replies show up here.
+  // The open conversation is re-read while this screen is shown and the app is in the foreground
+  // (RTK stops polling on unmount and on change), at a low rate even before a takeover, so the
+  // team's first reply and the takeover itself show without a tap; faster once the team has it,
+  // and fastest while a retried message is still being answered (assistantChat.pollInterval).
   const [awaiting, setAwaiting] = useState<{ conversationId: string; after: string } | null>(null);
-  const [takenOver, setTakenOver] = useState(false);
+  const [handoffState, setHandoffState] = useState('none');
+  const [appActive, setAppActive] = useState(AppState.currentState === 'active');
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (s) => setAppActive(s === 'active'));
+    return () => sub.remove();
+  }, []);
+  const [convStatus, setConvStatus] = useState('open');
   const { data, isFetching, isError, refetch, fulfilledTimeStamp } = useAiSupportConversationQuery(conversationId, {
     skip: !conversationId,
-    pollingInterval: awaiting && awaiting.conversationId === conversationId ? 4000 : takenOver ? 15000 : 0,
+    pollingInterval: pollInterval({
+      conversationId, visible: appActive, awaiting: Boolean(awaiting && awaiting.conversationId === conversationId), handoffState, status: convStatus,
+    }),
   });
+  // Earlier pages ("Load earlier messages"): the server sends the latest page first, with a cursor to the one before.
+  const [loadEarlier, { isFetching: loadingEarlier }] = useLazyAiSupportEarlierMessagesQuery();
+  const [earlier, setEarlier] = useState<Msg[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const prepending = useRef(false);
   const [start] = useStartAiSupportConversationMutation();
   const [sendMessage] = useSendAiSupportMessageMutation();
   const [escalate, { isLoading: escalating }] = useEscalateAiSupportMutation();
@@ -97,29 +116,39 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   const createdHere = useRef<string | null>(null);
   useEffect(() => {
     if (conversationId && conversationId === createdHere.current) { createdHere.current = null; return; }
-    setExtra([]); setPending([]); setConvOverride(null); setAwaiting(null);
+    setExtra([]); setPending([]); setConvOverride(null); setAwaiting(null); setEarlier([]); setOlderCursor(null);
   }, [conversationId]);
+  // Until an earlier page is loaded, the cursor to it is the latest page's.
+  useEffect(() => { if (!earlier.length) setOlderCursor(data?.page?.hasMore ? data.page.before : null); }, [data?.page?.hasMore, data?.page?.before, earlier.length]);
 
   const conversation: Conversation | null = convOverride || data?.conversation || null;
   // Taken over by a team member? Whichever the server said last: a fetch (polls included) or a send's reply.
-  const latest = convOverride && overrideAt.current > (fulfilledTimeStamp || 0) ? convOverride : data?.conversation || convOverride;
+  const latest: Conversation | null = latestConversation({ fetched: data?.conversation || null, fetchedAt: fulfilledTimeStamp || 0, override: convOverride, overrideAt: overrideAt.current });
   const humanActive = latest?.handoff?.state === 'human_active';
-  useEffect(() => { setTakenOver(humanActive); }, [humanActive]);
-  const messages: Msg[] = useMemo(() => {
-    const byId = new Map<string, Msg>();
-    for (const m of [...(data?.messages || []), ...extra]) byId.set(m._id, m);
-    return [...byId.values()].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
-  }, [data?.messages, extra]);
-  // Stop polling once the reply is here, or after 30 s (the server's own turn limit is shorter).
+  useEffect(() => { setHandoffState(latest?.handoff?.state || 'none'); setConvStatus(latest?.status || 'open'); }, [latest?.handoff?.state, latest?.status]);
+  // Earlier pages, the latest page (polled) and what sends returned: each message once, in the server's order.
+  const messages: Msg[] = useMemo(() => mergeMessages(earlier, data?.messages, extra), [earlier, data?.messages, extra]);
+  // Stop the fast poll once the reply is here, or after AWAIT_MAX_MS (the server's own turn limit is shorter).
   useEffect(() => {
     if (!awaiting) return undefined;
-    if (messages.some((m) => m.role === 'assistant' && Date.parse(m.createdAt) >= Date.parse(awaiting.after))) { setAwaiting(null); return undefined; }
-    const stop = setTimeout(() => setAwaiting(null), 30000);
+    if (answeredSince(messages, awaiting.after)) { setAwaiting(null); return undefined; }
+    const stop = setTimeout(() => setAwaiting(null), AWAIT_MAX_MS);
     return () => clearTimeout(stop);
   }, [awaiting, messages]);
-  const sentIds = new Set(messages.map((m) => m.clientMessageId).filter(Boolean));
-  const rows: (Msg | Pending)[] = [...messages, ...pending.filter((p) => !sentIds.has(p.clientMessageId))];
-  const ticketOpen = Boolean(conversation?.ticket && !['resolved', 'closed'].includes(conversation.ticket.status || ''));
+  const rows: (Msg | Pending)[] = [...messages, ...unconfirmed(messages, pending)];
+  const ticketOpen = isTicketOpen(conversation);
+
+  async function showEarlier() {
+    if (!conversationId || !olderCursor || loadingEarlier) return;
+    const id = conversationId;
+    try {
+      const res = await loadEarlier({ id, before: olderCursor }).unwrap();
+      if (active.current !== id) return;
+      prepending.current = true;
+      setEarlier((e) => mergeMessages(res.messages, e));
+      setOlderCursor(res.page?.hasMore ? res.page.before : null);
+    } catch (err) { toast.error(errText(err, t('assistant.earlierFailed', 'Could not load earlier messages. Try again.'))); }
+  }
   const back = () => (router.canGoBack() ? router.back() : router.replace(home as never));
   const openTicket = (id: string) => router.push(`${base}/tickets/${id}` as never);
 
@@ -153,19 +182,19 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
       } catch (err) {
         if (active.current !== id) return;
         const code = getApiErrorCode(err);
-        if (code === 'ASSISTANT_BUSY') {
+        const refusal = sendRefusal(code);
+        if (refusal.action === 'giveBack') {
           // Still answering the last one: nothing was saved; say so, and give the words back to send again.
           setPending((p) => p.filter((x) => x.clientMessageId !== clientMessageId));
           setText((cur) => cur || value);
-          toast.error(t('assistant.busy', 'Still answering your last message. One moment.'));
+          toast.error(t(refusal.key, refusal.text));
           return;
         }
         // Nothing was saved: the message stays, marked, for a retry with the same id.
         setPending((p) => p.map((x) => (x.clientMessageId === clientMessageId ? { ...x, failed: true } : x)));
-        if (code === 'AI_LIMITER_UNAVAILABLE' || code === 'AI_BUDGET_UNAVAILABLE') setBlocked(t('assistant.limiterDown', 'The assistant is unavailable right now. You can raise a ticket and the ZappyOne team will help.'));
-        else if (code === 'AI_BUDGET_EXHAUSTED') setBlocked(t('assistant.budgetReached', 'The assistant has reached its limit for today. You can raise a ticket and the ZappyOne team will help.'));
-        else if (code === 'AI_DAILY_LIMIT') setBlocked(t('assistant.dailyLimit', 'You have sent a lot of messages today. Raise a ticket, or try again tomorrow.'));
-        else toast.error(errText(err, t('assistant.sendFailed', 'Not sent. Tap the message to try again.')));
+        if (refusal.action === 'block') setBlocked(t(refusal.key, refusal.text));
+        else if (refusal.key === 'assistant.sendFailed') toast.error(errText(err, t(refusal.key, refusal.text)));
+        else toast.error(t(refusal.key, refusal.text));
       }
     } finally {
       sending.current = false;
@@ -197,9 +226,8 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
   }
 
   function retryAfter(m: Msg) {
-    const i = messages.indexOf(m);
-    const asked = messages.slice(0, i).reverse().find((x) => x.role === 'user');
-    if (asked) void send(asked.text);
+    const asked = questionBefore(messages, m);
+    if (asked) void send(asked);
   }
 
   function newConversation() { setShowHistory(false); setConversationId(null); setPicked(true); setBlocked(null); }
@@ -309,8 +337,13 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
         <ErrorState title={t('assistant.loadFailed', 'Could not open this conversation')} message={t('assistant.loadFailedHint', 'Check your connection and try again.')} onRetry={refetch} />
       ) : (
         <FlatList ref={list} data={rows} keyExtractor={(m) => ('_id' in m ? m._id : m.clientMessageId)} contentContainerStyle={styles.msgs}
-          keyboardShouldPersistTaps="handled" onContentSizeChange={() => list.current?.scrollToEnd({ animated: true })}
+          keyboardShouldPersistTaps="handled"
+          onContentSizeChange={() => { if (prepending.current) { prepending.current = false; return; } list.current?.scrollToEnd({ animated: true }); }}
           ListHeaderComponent={(
+            <View style={styles.headerStack}>
+            {olderCursor ? (
+              <Button label={t('assistant.earlier', 'Load earlier messages')} size="small" variant="outline" loading={loadingEarlier} onPress={showEarlier} />
+            ) : null}
             <View style={styles.disclosure}>
               <View style={styles.inline}>
                 <ShieldCheck size={14} color={zappy[600]} />
@@ -326,6 +359,7 @@ export function AssistantPage({ base = '/support', home = '/profile' }: { base?:
                   {ticketButton}
                 </View>
               ) : null}
+            </View>
             </View>
           )}
           ListFooterComponent={busy ? (
@@ -392,6 +426,7 @@ const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0 },
   inline: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   msgs: { gap: spacing.md, padding: spacing.base },
+  headerStack: { gap: spacing.md },
   disclosure: { gap: 6, padding: spacing.md, borderRadius: radius.large, backgroundColor: zappy[50] },
   bubble: { maxWidth: '85%', gap: 4, paddingHorizontal: 14, paddingVertical: 10, borderRadius: radius.large },
   them: { alignSelf: 'flex-start', backgroundColor: slate[100] },

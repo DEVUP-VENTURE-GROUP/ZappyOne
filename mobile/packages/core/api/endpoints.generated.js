@@ -368,9 +368,15 @@ export function endpoints(b, { adminApiPath }) {
     // A handover opens a normal support ticket, so it shows in My tickets too.
     aiSupportStatus: b.query({ query: () => '/ai-support/status' }),
     aiSupportConversations: b.query({ query: () => '/ai-support/conversations', providesTags: ['AiSupport'] }),
+    // The LATEST page of messages (oldest first) and page { hasMore, before }; polled while the chat is open.
     aiSupportConversation: b.query({
       query: (id) => `/ai-support/conversations/${id}`,
       providesTags: (r, e, id) => [{ type: 'AiSupport', id }],
+    }),
+    // The page before a cursor ("earlier messages"), read on demand and merged by id on screen.
+    aiSupportEarlierMessages: b.query({
+      query: ({ id, before, limit = 50 }) => ({ url: `/ai-support/conversations/${id}`, params: { before, limit } }),
+      keepUnusedDataFor: 0,
     }),
     startAiSupportConversation: b.mutation({
       query: () => ({ url: '/ai-support/conversations', method: 'POST', body: {} }),

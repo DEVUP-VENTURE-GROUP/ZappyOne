@@ -291,6 +291,7 @@ export const {
   useAiSupportStatusQuery,
   useAiSupportConversationsQuery,
   useAiSupportConversationQuery,
+  useLazyAiSupportEarlierMessagesQuery,
   useStartAiSupportConversationMutation,
   useSendAiSupportMessageMutation,
   useEscalateAiSupportMutation,

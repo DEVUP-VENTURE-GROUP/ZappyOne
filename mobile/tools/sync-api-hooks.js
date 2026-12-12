@@ -53,6 +53,7 @@ const LOGIC = [
   { from: 'provider/tradeToday.js', to: 'shared/tradeToday.js', imports: {} },
   { from: 'provider/staffTarget.js', to: 'shared/staffTarget.js', imports: {} },
   { from: 'utils/clock.js', to: 'shared/clock.js', imports: {} },
+  { from: 'support/assistantChat.js', to: 'shared/assistantChat.js', imports: {} },
   { from: 'utils/realtimeTags.js', to: 'shared/realtimeTags.js', imports: {} },
   { from: 'utils/partsRule.js', to: 'shared/partsRule.js', imports: {} },
   { from: 'components/account/passwordRules.js', to: 'shared/passwordRules.js', imports: {} },

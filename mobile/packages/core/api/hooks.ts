@@ -150,6 +150,7 @@ export const useAddTicketMessageMutation = h.useAddTicketMessageMutation;
 export const useAiSupportStatusQuery = h.useAiSupportStatusQuery;
 export const useAiSupportConversationsQuery = h.useAiSupportConversationsQuery;
 export const useAiSupportConversationQuery = h.useAiSupportConversationQuery;
+export const useLazyAiSupportEarlierMessagesQuery = h.useLazyAiSupportEarlierMessagesQuery;
 export const useStartAiSupportConversationMutation = h.useStartAiSupportConversationMutation;
 export const useSendAiSupportMessageMutation = h.useSendAiSupportMessageMutation;
 export const useEscalateAiSupportMutation = h.useEscalateAiSupportMutation;
