@@ -8,7 +8,8 @@ import { ActivityIndicator, Pressable, StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { FadeInDown, FadeOutUp } from 'react-native-reanimated';
-import { Bell, ChevronDown, MapPin, ScanLine, Search, UserRound } from 'lucide-react-native';
+import { Bell, ChevronDown, MapPin, ScanLine, Search, UserRound, Wallet, Zap } from 'lucide-react-native';
+import { useGetWalletQuery } from '@zappy/core/api';
 import { Button, Text, ZappyWordmark } from '@zappy/ui/components';
 import { accent, danger, ink, slate, zappy } from '@zappy/ui/theme/colors';
 import { radius } from '@zappy/ui/theme/radius';
@@ -79,6 +80,21 @@ function FestivePlace({ theme, greeting, eta, closed, loc, onPickLocation }: { t
   );
 }
 
+/** The wallet balance, only once the wallet has answered; nothing is shown in its place otherwise. */
+function WalletChip() {
+  const router = useRouter();
+  const { data } = useGetWalletQuery(undefined);
+  const paise = data?.wallet?.balancePaise;
+  if (typeof paise !== 'number') return null;
+  const rupees = (paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+  return (
+    <Pressable onPress={() => router.push('/wallet' as never)} accessibilityRole="button" accessibilityLabel={`Wallet balance ₹${rupees}`} style={styles.wallet}>
+      <Wallet size={15} color={zappy[700]} />
+      <Text variant="caption" weight="extrabold" color={zappy[700]}>₹{rupees}</Text>
+    </Pressable>
+  );
+}
+
 /** festive: the season's theme; the header takes its colour. */
 export function HomeHeader({ loc, isAuthed, onPickLocation, tint = null, eta = null, festive = null, greeting = '', closed = null }: { loc: HomeLocation; isAuthed: boolean; onPickLocation: () => void; tint?: string | null; eta?: number | null; festive?: Theme; greeting?: string; closed?: string | null }) {
   const router = useRouter();
@@ -86,22 +102,11 @@ export function HomeHeader({ loc, isAuthed, onPickLocation, tint = null, eta = n
   const unread = useUnread(isAuthed);
   return (
     <View style={[styles.header, { paddingTop: insets.top + spacing.sm }, festive ? { backgroundColor: festive.top, overflow: 'hidden' } : tint ? { backgroundColor: tint } : null]}>
-      {/* Blinkit's top: how soon someone can be at the door, big, with the address right under it. */}
-      {festive ? <FestivePlace theme={festive} greeting={greeting} eta={eta} closed={closed} loc={loc} onPickLocation={onPickLocation} /> : (eta != null || closed) && !loc.loading ? (
-        <Pressable onPress={onPickLocation} accessibilityRole="button" accessibilityLabel={`${closed ? 'Pros are offline' : 'Pro at your door in'} ${closed || `${eta} minutes`}, at ${loc.primary}. Change location`} style={styles.flex}>
-          <Text variant="caption" weight="bold" color={closed ? accent[700] : ink[500]} style={styles.etaLabel}>{closed ? 'PROS ARE OFFLINE' : 'PRO AT YOUR DOOR IN'}</Text>
-          <Text variant="heading1" weight="black" numberOfLines={1} style={styles.eta}>{closed || `${eta} min`}</Text>
-          <View style={styles.loc}>
-            <MapPin size={13} color={zappy[600]} strokeWidth={2.4} />
-            <Text variant="bodySmall" weight="bold" color={zappy[700]} numberOfLines={1} style={styles.shrink}>{loc.primary}{loc.secondary ? <Text variant="caption" color={ink[500]}>, {loc.secondary}</Text> : null}</Text>
-            <ChevronDown size={14} color={zappy[600]} strokeWidth={2.6} />
-          </View>
-        </Pressable>
-      ) : (
+      {festive ? <FestivePlace theme={festive} greeting={greeting} eta={eta} closed={closed} loc={loc} onPickLocation={onPickLocation} /> : (
       <View style={styles.flex}>
-        {/* The launch intro's logo lands exactly here. */}
+        {/* The launch intro's logo lands exactly here, so it is always shown. */}
         <LaunchBrandAnchor><ZappyWordmark size={HEADER_BRAND_SIZE} /></LaunchBrandAnchor>
-        {/* The area in bold, the city after it on the same line (Asif's top bar). */}
+        {/* The area in bold, the city after it on the same line, and the dropdown to change it. */}
         <Pressable onPress={onPickLocation} accessibilityRole="button" accessibilityLabel={`Service location: ${loc.primary}. Change location`} style={styles.loc}>
           {loc.loading ? <ActivityIndicator size="small" color={zappy[600]} /> : <MapPin size={16} color={accent[500]} strokeWidth={2.4} />}
           <Text variant="body" color={ink[700]} numberOfLines={1} style={styles.shrink}>
@@ -110,8 +115,16 @@ export function HomeHeader({ loc, isAuthed, onPickLocation, tint = null, eta = n
           </Text>
           <ChevronDown size={16} color={zappy[600]} strokeWidth={2.6} />
         </Pressable>
+        {/* How soon a pro can be here, from serviceability's fastest live pro; or when they're back. */}
+        {(eta != null || closed) && !loc.loading ? (
+          <View style={[styles.etaPill, closed ? styles.etaPillOff : null]} accessibilityLabel={closed ? `Pros are offline. ${closed}` : `Pro at your door in ${eta} minutes`}>
+            <Zap size={12} color={closed ? accent[700] : zappy[700]} fill={closed ? 'transparent' : zappy[700]} />
+            <Text variant="caption" weight="bold" color={closed ? accent[700] : zappy[700]}>{closed ? `Pros offline · ${closed}` : `Pro at your door in ${eta} min`}</Text>
+          </View>
+        ) : null}
       </View>
       )}
+      {isAuthed ? <WalletChip /> : null}
       {isAuthed ? (
         <GlassSurface style={styles.bellShape} fallbackStyle={styles.bell} interactive>
         <Pressable onPress={() => router.push('/notifications' as never)} accessibilityRole="button" accessibilityLabel={unread ? `${unread} unread notifications` : 'Notifications'} style={styles.bellShape}>
@@ -120,13 +133,12 @@ export function HomeHeader({ loc, isAuthed, onPickLocation, tint = null, eta = n
         </Pressable>
         </GlassSurface>
       ) : <Button label="Sign in" size="small" onPress={() => router.push('/(auth)/login' as never)} />}
-      {isAuthed ? (
-        <GlassSurface style={styles.bellShape} fallbackStyle={styles.bell} interactive>
-          <Pressable onPress={() => router.push('/(tabs)/profile' as never)} accessibilityRole="button" accessibilityLabel="Your profile" style={styles.bellShape}>
-            <UserRound size={18} color={zappy[700]} />
-          </Pressable>
-        </GlassSurface>
-      ) : null}
+      {/* Profile is no longer a tab: its door is here, for guests too (settings, help, sign in). */}
+      <GlassSurface style={styles.bellShape} fallbackStyle={styles.bell} interactive>
+        <Pressable onPress={() => router.navigate('/profile' as never)} accessibilityRole="button" accessibilityLabel="Your profile" style={styles.bellShape}>
+          <UserRound size={18} color={zappy[700]} />
+        </Pressable>
+      </GlassSurface>
     </View>
   );
 }
@@ -160,6 +172,9 @@ const styles = StyleSheet.create({
   flex: { flex: 1, minWidth: 0, gap: 2 },
   shrink: { flexShrink: 1 },
   etaLabel: { letterSpacing: 1 },
+  etaPill: { flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', marginTop: 6, paddingHorizontal: 8, height: 22, borderRadius: 11, backgroundColor: 'rgba(255,255,255,0.75)' },
+  etaPillOff: { backgroundColor: 'rgba(255,240,224,0.9)' },
+  wallet: { flexDirection: 'row', alignItems: 'center', gap: 4, height: 40, paddingHorizontal: 10, borderRadius: radius.button, borderWidth: 1, borderColor: zappy[100], backgroundColor: '#fff' },
   eta: { letterSpacing: -0.8, lineHeight: 32 },
   header: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingHorizontal: spacing.base, paddingBottom: spacing.sm, backgroundColor: zappy[100] },
   loc: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },

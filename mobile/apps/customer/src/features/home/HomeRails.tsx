@@ -1,14 +1,15 @@
 // The sections of Home below the hero (the website's HomeRails); each shows only what real data backs.
 import { Image, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { ArrowRight, CheckCircle2, ChevronRight, Clock, MapPin, RotateCcw, ShieldCheck, Star, Store, Wrench, XCircle } from 'lucide-react-native';
+import { ArrowRight, CheckCircle2, ChevronRight, Clock, MapPin, RotateCcw, ShieldCheck, Star, Store, XCircle } from 'lucide-react-native';
 import { useGetAvailablePromosQuery, useNearbyShopsQuery } from '@zappy/core/api';
+import { isDemoStore } from '../stores/demoStores';
+import { useFreshOnFocus } from '../stores/useFreshOnFocus';
 import { AREA_PHOTO } from '@zappy/core/shared/homepageContent';
 import { offerEnds, offerHeadline, offerTerms } from '@zappy/core/shared/season';
 import { artFor, servicePhoto } from '@zappy/core/shared/serviceArt';
 import { icon3dFor } from '@zappy/core/shared/icons3d';
 import { Skeleton, Text } from '@zappy/ui/components';
-import { GlassSurface } from '@zappy/ui/components/Glass';
 import { toast } from '@zappy/ui/components/Toast';
 import { webAsset } from '@zappy/ui/lib/media';
 import { artSource } from '../../lib/art';
@@ -33,20 +34,6 @@ export function SectionTitle({ title, action, onAction }: { title: string; actio
 
 function Rail({ children }: { children: React.ReactNode }) {
   return <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.rail}>{children}</ScrollView>;
-}
-
-export function ModeSwitch({ onStores }: { onStores: () => void }) {
-  return (
-    <GlassSurface style={styles.modeShape} fallbackStyle={styles.mode} accessibilityRole="tablist">
-      <View style={[styles.modeBtn, styles.modeOn]} accessibilityRole="tab" accessibilityState={{ selected: true }}>
-        <Wrench size={17} color="#fff" /><Text variant="bodySmall" weight="bold" color="#fff">Book a service</Text>
-      </View>
-      <Pressable onPress={onStores} style={styles.modeBtn} accessibilityRole="tab" accessibilityState={{ selected: false }}>
-        <Store size={17} color={zappy[700]} /><Text variant="bodySmall" weight="bold" color={zappy[700]}>Shop from Stores</Text>
-        <View style={styles.newBadge}><Text variant="caption" weight="bold" color="#fff">New</Text></View>
-      </Pressable>
-    </GlassSurface>
-  );
 }
 
 export function ZappyOnePromo({ onExplore }: { onExplore: () => void }) {
@@ -133,9 +120,11 @@ function StoreCard({ shop, onOpen }: { shop: Shop; onOpen: () => void }) {
 
 export function LocalStores({ lat, lng, enabled, onOpenShop, onViewAll }: { lat?: number | null; lng?: number | null; enabled: boolean; onOpenShop: (id: string) => void; onViewAll: () => void }) {
   const skip = !enabled || lat == null || lng == null;
-  const { data, isLoading, isError } = useNearbyShopsQuery({ lat, lng, radiusKm: 10 }, { skip });
+  const { data, isLoading, isError, refetch, fulfilledTimeStamp } = useNearbyShopsQuery({ lat, lng, radiusKm: 10 }, { skip });
+  useFreshOnFocus({ refetch, fetchedAt: fulfilledTimeStamp, skip });
   if (skip || isError) return null;
-  const shops: Shop[] = (data?.shops || []).slice(0, 8);
+  // Seeded test stores are never shown to customers.
+  const shops: Shop[] = ((data?.shops || []) as Shop[]).filter((x) => !isDemoStore(x)).slice(0, 8);
   let body = <Rail>{shops.map((s) => <StoreCard key={s._id} shop={s} onOpen={() => onOpenShop(s._id)} />)}</Rail>;
   if (isLoading) body = <Rail>{[0, 1, 2].map((i) => <Skeleton key={i} width={230} height={210} />)}</Rail>;
   else if (!shops.length) {
@@ -247,10 +236,6 @@ const styles = StyleSheet.create({
   section: { gap: spacing.md },
   title: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.md },
   rail: { gap: spacing.md, paddingRight: spacing.base },
-  modeShape: { flexDirection: 'row', gap: 4, padding: 4, borderRadius: 16 },
-  mode: { backgroundColor: zappy[50], borderWidth: 1, borderColor: zappy[100] },
-  modeBtn: { flex: 1, minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: spacing.sm, borderRadius: 12 },
-  modeOn: { backgroundColor: zappy[600] },
   promo: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.base, borderRadius: radius.extraLarge, backgroundColor: zappy[50], borderWidth: 1, borderColor: zappy[100] },
   promoBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, alignSelf: 'flex-start', minHeight: 40, marginTop: spacing.sm, paddingHorizontal: spacing.base, borderRadius: radius.pill, backgroundColor: zappy[600] },
   card: { width: 230, overflow: 'hidden', borderRadius: radius.large, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
@@ -267,5 +252,4 @@ const styles = StyleSheet.create({
   list: { overflow: 'hidden', borderRadius: radius.large, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   listRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingHorizontal: spacing.base, paddingVertical: spacing.md, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border },
   dotIcon: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
-  newBadge: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.pill, backgroundColor: accent[600] },
 });
