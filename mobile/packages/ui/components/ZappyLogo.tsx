@@ -117,6 +117,8 @@ export const ZappyLogo = memo(ZappyLogoBase);
  * brand blue and "One" in the pin's amber.
  */
 const MARK = require('../assets/branding/zappy-mark.webp');
+/** The mark alone (the running Z with the orange pin), for places too small for the name. */
+export const ZAPPY_MARK = MARK;
 
 export function ZappyWordmark({ size = 24 }: { size?: number }) {
   return (

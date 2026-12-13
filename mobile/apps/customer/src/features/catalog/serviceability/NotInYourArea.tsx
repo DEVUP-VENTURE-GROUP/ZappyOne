@@ -24,7 +24,7 @@ export function NotInYourArea({ place, lat, lng, address, areas = [], onChangeLo
 
   async function notify() {
     if (!signedIn) { router.push('/(auth)/login' as never); return; }
-    try { await notifyLaunch({ lat, lng, address: address || place || '' }).unwrap(); setNotified(true); toast.success('We will tell you the day we start here'); }
+    try { await notifyLaunch({ lat, lng, address: address || place || '' }).unwrap(); setNotified(true); toast.success(soon ? 'Request saved' : 'We will tell you the day we start here'); }
     catch (err) { toast.error(errText(err, 'Could not save your request. Try again.')); }
   }
 
@@ -34,11 +34,11 @@ export function NotInYourArea({ place, lat, lng, address, areas = [], onChangeLo
       <Text variant="heading2" weight="extrabold" style={styles.center}>{soon ? `We are setting up in ${place || 'your area'}` : 'Your neighbourhood is on our list'}</Text>
       <Text variant="body" color={ink[500]} style={styles.center}>
         {soon
-          ? 'You are inside our service area, but no verified pro has joined this spot yet. We will tell you the day the first one does.'
+          ? 'You are inside our service area, but no verified pro has joined this spot yet. Ask for it here: requests decide which pros we bring on next.'
           : `ZappyOne is growing city by city. We are not in ${place || 'your area'} yet, and every request from here counts toward where we open next.`}
       </Text>
       <View style={styles.actions}>
-        <Button label={notified ? 'We will tell you' : 'Notify me when live'} loading={isLoading} disabled={notified}
+        <Button label={notified ? (soon ? 'Request saved' : 'We will tell you') : soon ? 'Ask for ZappyOne here' : 'Notify me when live'} loading={isLoading} disabled={notified}
           icon={notified ? <Check size={16} color="#fff" /> : <BellRing size={16} color="#fff" />} onPress={notify} fullWidth size="large" />
         <Button label="Change address" variant="outline" icon={<MapPin size={16} color={ink[700]} />} onPress={onChangeLocation} fullWidth size="large" />
       </View>

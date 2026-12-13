@@ -1,99 +1,74 @@
-import { StyleSheet, View } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Tabs, useRouter } from 'expo-router';
-import { NativeTabs } from 'expo-router/native-tabs';
-import { ClipboardList, Home, LayoutGrid, Store, User } from 'lucide-react-native';
-import { FROSTED, LIQUID_GLASS } from '@zappy/ui/components/Glass';
-import { useAppSelector } from '@zappy/core/store/hooks';
-import { useUnread } from '../../src/features/home/useUnread';
+import { Image, StyleSheet, View } from 'react-native';
+import { Tabs } from 'expo-router';
+import { Droplets, Flower2, Store, Wrench } from 'lucide-react-native';
+import { ZAPPY_MARK } from '@zappy/ui/components/ZappyLogo';
 import { useCurrentSeasonQuery } from '@zappy/core/api';
 import useFestiveLook from '@zappy/core/shared/useFestiveLook';
 import { useReducedMotion } from '@zappy/core/hooks/useReducedMotion';
 import { useT } from '@zappy/ui/lib/i18n';
 import { JhalarEdge } from '../../src/features/home/festive/JhalarEdge';
 import { SafeSection } from '@zappy/ui/components/common/SafeSection';
-import { colors, zappy } from '@zappy/ui/theme/colors';
+import { colors } from '@zappy/ui/theme/colors';
+import { ZappyTabBar, type ZappyTabBarProps } from '../../src/features/navigation/ZappyTabBar';
+import { VacuumIcon } from '../../src/features/navigation/VacuumIcon';
 import { ActiveJobPill } from '../../src/features/home/ActiveJobPill';
 import { RateLastJob } from '../../src/features/home/RateLastJob';
 
-// Apple's Liquid Glass tab bar on iOS 26+: same slots and order; Stores is disabled there so its press only opens the stores screen.
-function GlassTabs({ unread }: { unread: number }) {
-  const t = useT();
-  const router = useRouter();
-  return (
-    <NativeTabs tintColor={colors.primary} screenListeners={({ route }) => ({ tabPress: () => { if (route.name === 'stores') router.push('/nearby-shops' as never); } })}>
-      <NativeTabs.Trigger name="index" disableAutomaticContentInsets>
-        <NativeTabs.Trigger.Label>{t('nav.home', 'Home')}</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf={{ default: 'house', selected: 'house.fill' }} />
-      </NativeTabs.Trigger>
-      <NativeTabs.Trigger name="services">
-        <NativeTabs.Trigger.Label>{t('nav.services', 'Services')}</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf={{ default: 'square.grid.2x2', selected: 'square.grid.2x2.fill' }} />
-      </NativeTabs.Trigger>
-      <NativeTabs.Trigger name="stores" disabled>
-        <NativeTabs.Trigger.Label>{t('nav.stores', 'Stores')}</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf="storefront" />
-      </NativeTabs.Trigger>
-      <NativeTabs.Trigger name="orders">
-        <NativeTabs.Trigger.Label>{t('nav.bookings', 'Bookings')}</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf={{ default: 'list.clipboard', selected: 'list.clipboard.fill' }} />
-      </NativeTabs.Trigger>
-      <NativeTabs.Trigger name="profile">
-        <NativeTabs.Trigger.Label>{t('nav.profile', 'Profile')}</NativeTabs.Trigger.Label>
-        <NativeTabs.Trigger.Icon sf={{ default: 'person', selected: 'person.fill' }} />
-        {unread > 0 ? <NativeTabs.Trigger.Badge>{unread > 9 ? '9+' : String(unread)}</NativeTabs.Trigger.Badge> : null}
-      </NativeTabs.Trigger>
-    </NativeTabs>
-  );
+// ZO: the ZappyOne mark itself, in full colour when selected and softened when not.
+function BrandIcon({ focused, size }: { focused: boolean; size: number }) {
+  return <Image source={ZAPPY_MARK} style={{ width: size * 1.3, height: size, opacity: focused ? 1 : 0.55 }} resizeMode="contain" accessibilityIgnoresInvertColors />;
 }
 
-// The website's bottom bar on a phone: Home, Services, Stores, Bookings, Profile; tracking opens from the live-job card and Bookings. A festival wears it lightly.
-// Without Liquid Glass (Android, older iOS) it is the same floating rounded bar as on iOS 26, on a frosted surface, the selected tab in a capsule.
+/**
+ * Six tabs, in this order: ZO (Home), Cleaning, Wash, Repair, Stores, Beauty.
+ * Bookings, Profile, All services and Track stay as routes without a button, opened
+ * from the Home header, the profile menu and the live-job pill.
+ *
+ * One bar on every platform (ZappyTabBar): iOS's native tab bar folds a sixth
+ * tab into "More" on a phone. On iOS 26 it sits on Liquid Glass. A festival
+ * wears it lightly.
+ */
 export default function CustomerTabs() {
   const t = useT();
-  const router = useRouter();
-  // The unread count hangs off Profile, as on the website's bar; same query as the Home bell.
-  const isAuthed = useAppSelector((s) => s.auth.isAuthenticated && s.auth.role === 'user');
-  const unread = useUnread(isAuthed);
   const { data } = useCurrentSeasonQuery(undefined);
   const festive = useFestiveLook(data?.season?.theme, useReducedMotion());
-  const insets = useSafeAreaInsets();
-  if (LIQUID_GLASS) return <View style={{ flex: 1 }}><GlassTabs unread={unread} /><ActiveJobPill /><RateLastJob /></View>;
+  // A festival dresses the bar in its own wash and bunting.
+  const background = festive ? (
+    <View style={[styles.festiveBack, { backgroundColor: festive.wash }]}>
+      <SafeSection name="festive-tabbar"><JhalarEdge color={festive.dark ? festive.accent : festive.paint[4] || festive.accent} /></SafeSection>
+    </View>
+  ) : undefined;
   return (
     <View style={{ flex: 1, backgroundColor: festive ? festive.wash : colors.background }}>
-    <Tabs safeAreaInsets={{ bottom: 0 }} screenOptions={{
-      headerShown: false,
-      tabBarActiveTintColor: festive ? festive.accent : colors.primary,
-      tabBarStyle: [styles.bar, { marginBottom: Math.max(insets.bottom, 12) }],
-      tabBarItemStyle: styles.item,
-      tabBarActiveBackgroundColor: festive ? 'rgba(255,255,255,0.55)' : zappy[50],
-      ...(festive ? {
-        tabBarBackground: () => (
-          <View style={[styles.festiveBack, { backgroundColor: festive.wash }]}>
-            <SafeSection name="festive-tabbar"><JhalarEdge color={festive.dark ? festive.accent : festive.paint[4] || festive.accent} /></SafeSection>
-          </View>
-        ),
-      } : {}),
-      tabBarInactiveTintColor: colors.textMuted,
-      tabBarLabelStyle: { fontFamily: 'Figtree-Bold', fontSize: 11 },
-    }}>
-      <Tabs.Screen name="index" options={{ title: t('nav.home', 'Home'), tabBarIcon: ({ color, size }) => <Home color={color} size={size} /> }} />
-      <Tabs.Screen name="services" options={{ title: t('nav.services', 'Services'), tabBarIcon: ({ color, size }) => <LayoutGrid color={color} size={size} /> }} />
-      <Tabs.Screen name="stores" options={{ title: t('nav.stores', 'Stores'), tabBarIcon: ({ color, size }) => <Store color={color} size={size} /> }}
-        listeners={{ tabPress: (e) => { e.preventDefault(); router.push('/nearby-shops' as never); } }} />
-      <Tabs.Screen name="orders" options={{ title: t('nav.bookings', 'Bookings'), tabBarIcon: ({ color, size }) => <ClipboardList color={color} size={size} /> }} />
-      <Tabs.Screen name="track" options={{ href: null }} />
-      <Tabs.Screen name="profile" options={{ title: t('nav.profile', 'Profile'), tabBarBadge: unread > 0 ? (unread > 9 ? '9+' : unread) : undefined, tabBarIcon: ({ color, size }) => <User color={color} size={size} /> }} />
-    </Tabs>
-    <ActiveJobPill />
-    <RateLastJob />
+      <Tabs backBehavior="history" safeAreaInsets={{ bottom: 0 }} screenOptions={{ headerShown: false }}
+        tabBar={(props) => (
+          <ZappyTabBar {...(props as unknown as ZappyTabBarProps)} visible={VISIBLE} background={background}
+            tint={festive ? festive.accent : colors.primary} capsuleColor={festive ? 'rgba(255,255,255,0.6)' : '#E8F0FF'} />
+        )}>
+        <Tabs.Screen name="index" options={{ title: 'ZO', tabBarAccessibilityLabel: of(t('nav.home', 'Home'), 1), tabBarIcon: ({ focused }) => <BrandIcon focused={focused} size={20} /> }} />
+        <Tabs.Screen name="cleaning" options={{ title: 'Cleaning', tabBarAccessibilityLabel: of('Cleaning', 2), tabBarIcon: ({ color }) => <VacuumIcon color={color} size={21} /> }} />
+        <Tabs.Screen name="wash" options={{ title: 'Wash', tabBarAccessibilityLabel: of('Wash', 3), tabBarIcon: ({ color }) => <Droplets color={color} size={21} /> }} />
+        <Tabs.Screen name="repairs" options={{ title: 'Repair', tabBarAccessibilityLabel: of('Repair', 4), tabBarIcon: ({ color }) => <Wrench color={color} size={21} /> }} />
+        <Tabs.Screen name="stores" options={{ title: t('nav.storesTab', 'Stores'), tabBarAccessibilityLabel: of(t('nav.storesTab', 'Stores'), 5), tabBarIcon: ({ color }) => <Store color={color} size={21} /> }} />
+        <Tabs.Screen name="beauty" options={{ title: 'Beauty', tabBarAccessibilityLabel: of('Beauty', 6), tabBarIcon: ({ color }) => <Flower2 color={color} size={21} /> }} />
+        <Tabs.Screen name="services" options={HIDDEN} />
+        <Tabs.Screen name="orders" options={HIDDEN} />
+        <Tabs.Screen name="profile" options={HIDDEN} />
+        <Tabs.Screen name="track" options={HIDDEN} />
+      </Tabs>
+      <ActiveJobPill />
+      <RateLastJob />
     </View>
   );
 }
 
-const BAR_RADIUS = 30;
+// A route of this navigator without a button. Not `href: null`: expo-router 58 redirects away from those, so Bookings and Profile could not be opened.
+// Screen readers count only the six visible tabs, not the hidden routes.
+const of = (label: string, n: number) => `${label}, tab, ${n} of 6`;
+const HIDDEN = { tabBarButton: () => null, tabBarItemStyle: { display: 'none' as const } };
+
+const VISIBLE = ['index', 'cleaning', 'wash', 'repairs', 'stores', 'beauty'];
+
 const styles = StyleSheet.create({
-  bar: { ...FROSTED, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(15,23,42,0.08)', marginHorizontal: 16, height: 60, paddingTop: 0, paddingBottom: 0, borderRadius: BAR_RADIUS },
-  item: { marginVertical: 6, marginHorizontal: 3, borderRadius: BAR_RADIUS - 6, overflow: 'hidden' },
-  festiveBack: { flex: 1, borderRadius: BAR_RADIUS, overflow: 'hidden' },
+  festiveBack: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderRadius: 30, overflow: 'hidden' },
 });
