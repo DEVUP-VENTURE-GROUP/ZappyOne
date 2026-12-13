@@ -39,8 +39,8 @@ import { SafeSection } from '@zappy/ui/components/common/SafeSection';
 import useFestiveLook from '@zappy/core/shared/useFestiveLook';
 import { useReducedMotion } from '@zappy/core/hooks/useReducedMotion';
 import { HeroCarousel } from './HeroCarousel';
-import { FloatingGlassHeader, HomeHeader, SearchBar, type HomeLocation } from './HomeHeader';
-import { BookAgain, CampaignBanners, LocalStores, ModeSwitch, OffersDeals, PopularServices, RecentActivity, ZappyOnePromo } from './HomeRails';
+import { HomeHeader, SearchBar, type HomeLocation } from './HomeHeader';
+import { BookAgain, CampaignBanners, LocalStores, OffersDeals, PopularServices, RecentActivity, ZappyOnePromo } from './HomeRails';
 import { useHomeAds } from './useHomeAds';
 import { ART_RATIO, type HomeAd } from './PromoBanner';
 import { bestOfferPct, localBanners, pickPopular } from '@zappy/core/shared/homepageContent';
@@ -48,6 +48,8 @@ import { Skeleton, Text } from '@zappy/ui/components';
 import { ComingSoonRow } from './ComingSoonRow';
 import { HomeFooter } from './HomeFooter';
 import { HomeMarketplace } from './HomeMarketplace';
+import { HomeHero } from './HomeHero';
+import { SectionRail } from './SectionRail';
 import { LocationSheet, type PickedArea } from './LocationSheet';
 import { ProblemChips } from './ProblemChips';
 import { ServiceGrid } from './ServiceGrid';
@@ -193,13 +195,17 @@ export function HomePage() {
   const { heroList, campaignList } = useMemo(() => {
     const opts = { liveAreas: new Set(allDomains.map((d) => d.code)), bestOfferPct: bestOfferPct(promoData?.promos), link: ({ area, offers }: { area?: string; offers?: boolean }) => (offers ? '/promos' : area ? `/services?category=${area}` : '/services') };
     return {
-      heroList: (heroBanners.length ? heroBanners : localBanners('hero', opts)) as HomeAd[],
+      // The bundled repairs banner names AC, electrical and plumbing, none of which the catalog offers: held back until its art matches.
+      // Bundled hero banners: "every-service" is now Home's own welcome card, and "home-repairs" names AC, electrical and
+      // plumbing, which the catalog doesn't offer. So the carousel carries admin promotions only.
+      heroList: (heroBanners.length ? heroBanners : (localBanners('hero', opts) as HomeAd[]).filter((b) => b._id !== 'local-home-repairs' && b._id !== 'local-every-service')) as HomeAd[],
       campaignList: [...campaignBanners, ...(localBanners('campaign', opts) as HomeAd[])],
     };
   }, [allDomains, promoData, heroBanners, campaignBanners]);
   const { width: screen } = useWindowDimensions();
   const tabSpace = useTabBarSpace();
-  const goStores = () => router.push('/nearby-shops' as never);
+  // Stores is a tab of its own now.
+  const goStores = () => router.navigate('/stores' as never);
   const notHere = svc?.status === 'not_here';
   // A festival running (Admin → Festive home): its own top on home; light ones also tint the header.
   const { data: seasonData, isLoading: loadingSeason, refetch: refetchSeason } = useCurrentSeasonQuery(undefined);
@@ -211,13 +217,13 @@ export function HomePage() {
   const tint = theme ? theme.top : null;
   // The scroll position, so festive sections and dividers play as they come up the screen.
   const scrollY = useSharedValue(0);
-  // Past the top bar, the floating glass header takes over (iOS 26).
-  const [pastTop, setPastTop] = useState(false);
-  const pastFlag = useSharedValue(false);
+  // The welcome card's mascot plays only while the card is on screen.
+  const [heroInView, setHeroInView] = useState(true);
+  const heroSeen = useSharedValue(true);
   const onScroll = useAnimatedScrollHandler((e) => {
     scrollY.value = e.contentOffset.y;
-    const past = e.contentOffset.y > 120;
-    if (past !== pastFlag.value) { pastFlag.value = past; runOnJS(setPastTop)(past); }
+    const seen = e.contentOffset.y < 300;
+    if (seen !== heroSeen.value) { heroSeen.value = seen; runOnJS(setHeroInView)(seen); }
   });
 
   async function onRefresh() {
@@ -234,7 +240,7 @@ export function HomePage() {
       <HomeScrollY.Provider value={scrollY}>
       <Animated.ScrollView onScroll={onScroll} scrollEventThrottle={16} contentContainerStyle={[styles.body, { paddingBottom: tabSpace }]} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}>
         {season ? <SafeSection name="festive-hero"><View style={styles.festive}><FestiveHero season={season} theme={theme} services={services} onOpen={(s) => openService(s)} /></View></SafeSection> : null}
-        <ModeSwitch onStores={goStores} />
+        {notHere ? null : <HomeHero onBook={() => router.push('/services' as never)} onStores={goStores} active={heroInView && !spotOpen && !locSheet} />}
         {activeJob ? <ActiveJobCard job={activeJob} onOpen={() => router.push(activeJob.href as never)} /> : null}
         {/* A booking started and left: back to where they stopped (jobs/checkout-draft). */}
         <ContinueBookingCard isAuthed={isAuthed} />
@@ -250,6 +256,7 @@ export function HomePage() {
             {nothingLive && !loadingCatalog ? <ComingSoonRow groups={comingSoon} loc={loc} /> : null}
             {settling ? <Skeleton height={Math.round((screen - spacing.base * 2) / ART_RATIO)} style={styles.heroSkel} /> : null}
             {!settling && !nothingLive && !season ? <HeroCarousel banners={heroList} domains={allDomains} onOpen={openService} onOpenBanner={openBanner} onImageError={onBannerImageError} /> : null}
+            {!settling ? <SectionRail domains={catalog?.domains || []} svc={svc} /> : null}
             {/* During a festival each section rises in after the last. */}
             {settling || (loc.lat != null && !svc && checkingArea) ? <SkeletonGrid /> : <Reveal on={!!theme}><ServiceGrid domains={allDomains} onOpenArea={(d) => router.push(areaPath(d) as never)} onMore={() => router.push('/services' as never)} /></Reveal>}
             <Reveal on={!!theme}><ProblemChips services={services} /></Reveal>
@@ -270,7 +277,6 @@ export function HomePage() {
         )}
       </Animated.ScrollView>
       </HomeScrollY.Provider>
-      <FloatingGlassHeader shown={pastTop} loc={loc} isAuthed={isAuthed} onPickLocation={() => setLocSheet(true)} />
       <SpotlightSearch open={spotOpen} onClose={() => setSpotOpen(false)} lat={loc.lat} lng={loc.lng} />
       <LocationSheet open={locSheet} onClose={() => setLocSheet(false)} onUseCurrent={useCurrent} detecting={detecting} onPick={pick} />
     </View>
