@@ -19,6 +19,7 @@ import { accent, colors, ink, slate, success, zappy } from '@zappy/ui/theme/colo
 import { radius } from '@zappy/ui/theme/radius';
 import { spacing } from '@zappy/ui/theme/spacing';
 import { jobsDoneLabel } from '@zappy/core/shared/jobsDone';
+import { isDemoStore } from '../stores/demoStores';
 
 interface Shop { _id: string; businessName: string; coverImageUrl?: string; services?: { name: string }[]; category?: string; rating?: number; reviewCount?: number; completedJobs?: number; openNow?: boolean | null; todayHours?: { closesAt?: string } }
 
@@ -30,7 +31,8 @@ export function NearbyShopsPage() {
   const [service, setService] = useState('');
   useEffect(() => { loadGeoLocation().then(setLoc); }, []);
   const { data, isLoading, isFetching } = useNearbyShopsQuery({ lat: loc?.lat, lng: loc?.lng, service: service || undefined, radiusKm: 15 }, { skip: !loc });
-  const shops: Shop[] = useMemo(() => data?.shops || [], [data]);
+  // Seeded test stores are never shown to customers.
+  const shops: Shop[] = useMemo(() => ((data?.shops || []) as Shop[]).filter((x) => !isDemoStore(x)), [data]);
   const filters = useMemo(() => [{ code: '', name: t('activity.filter.all', 'All') }, ...(data?.services || [])], [data, t]);
   const back = () => (router.canGoBack() ? router.back() : router.replace('/' as never));
 
