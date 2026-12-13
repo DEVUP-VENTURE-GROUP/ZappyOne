@@ -120,17 +120,16 @@ async function submitFeedback(req, res, next) {
 
 async function createTicket(req, res, next) {
   try {
-    if (!['user', 'worker', 'shop', 'event_partner'].includes(req.auth.role)) {
+    const { openTicket, RAISER_KINDS } = require('./support-ticket.service');
+    if (!RAISER_KINDS.includes(req.auth.role)) {
       return res.status(403).json({ error: 'Forbidden' });
     }
-    const slaHours = { urgent: 1, high: 2, normal: 4, low: 24 }[req.body.priority] || 4;
-    const ticket = await SupportTicket.create({
-      ...req.body,
+    // Only the form's own fields: who raised it and where it came from are the server's to set.
+    const { category, subject, description, orderId, attachments, priority } = req.body;
+    const ticket = await openTicket({
       raisedBy: { kind: req.auth.role, id: req.auth.sub },
-      slaDeadline: new Date(Date.now() + slaHours * 3600 * 1000),
-      messages: [{ from: req.auth.role, fromId: req.auth.sub, text: req.body.description }],
+      category, subject, description, orderId, attachments, priority,
     });
-    require('./support-notify').toAdmin(ticket, req.body.description, { isNew: true });
     res.status(201).json({ ticket });
   } catch (err) { next(err); }
 }
@@ -210,6 +209,8 @@ async function adminReplyTicket(req, res, next) {
       ticket.status = 'in_progress';
     }
     await ticket.save();
+    // A chat a team member has taken over shows this reply too (never throws; retried when the chat opens).
+    await require('../ai-support/team-replies').syncTicket(ticket.toObject());
     require('./support-notify').toRaiser(ticket, req.body.text);
     await require('../admin/audit.service').fromRequest(req, 'admin.support_reply', { kind: 'ticket', id: req.params.id }, null, { text: req.body.text, status: req.body.status });
     res.json({ ticket });
@@ -228,6 +229,7 @@ async function adminUpdateTicketStatus(req, res, next) {
     }
     if (!ticket.assignedTo) ticket.assignedTo = req.auth.sub;
     await ticket.save();
+    if (req.body.note) await require('../ai-support/team-replies').syncTicket(ticket.toObject());
     res.json({ ticket });
   } catch (err) { next(err); }
 }

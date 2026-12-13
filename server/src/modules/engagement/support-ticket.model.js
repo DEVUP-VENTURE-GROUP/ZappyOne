@@ -26,6 +26,11 @@ const ticketSchema = new mongoose.Schema(
 
     orderId: { type: mongoose.Schema.Types.ObjectId, ref: 'Order' },
 
+    // Where it was raised: the support form, or a handover from the AI assistant
+    // (ai-support), whose conversation the team can read from the ticket.
+    source: { type: String, enum: ['app', 'ai_assistant'], default: 'app' },
+    aiConversationId: { type: mongoose.Schema.Types.ObjectId, ref: 'AiSupportConversation', default: null, index: true },
+
     status: {
       type: String,
       enum: ['open', 'in_progress', 'waiting_user', 'resolved', 'closed'],
@@ -47,6 +52,9 @@ const ticketSchema = new mongoose.Schema(
         fromId: mongoose.Schema.Types.ObjectId,
         text: String,
         at: { type: Date, default: Date.now },
+        // Set by the AI assistant's appends (ai-support/escalation appendToTicket): one key per chat message,
+        // so a retried send never adds the same words twice. Absent on everything else.
+        key: { type: String, default: undefined },
       },
     ],
 

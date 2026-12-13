@@ -84,6 +84,9 @@ function mountRoutes(app) {
   // Engagement FIRST — /orders/suggestions, /orders/:id/chat etc. must match
   // before the generic /api/orders/:id route below intercepts them.
   app.use('/api', engagementRoutes);
+  // ZappyOne Assistant (AI help chat) and, for the support team, a handed-over conversation (ai-support/).
+  app.use('/api/ai-support', require('../modules/ai-support/ai-support.routes'));
+  app.use(`/api/${slug}/support/ai`, require('../modules/ai-support/ai-support.routes').adminRouter);
   app.use(`/api/${slug}/support`, engagementRoutes.adminRouter);
   app.use('/api/orders', orderRoutes);
   app.use('/api/orders', featuresRoutes);              // Feature routes: /api/orders/:id/service-photos, /tip, etc.

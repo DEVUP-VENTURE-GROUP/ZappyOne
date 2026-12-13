@@ -85,9 +85,41 @@ const schema = Joi.object({
   SMS_PROVIDER_KEY: Joi.string().default(''),
   SMS_FROM: Joi.string().default('ZAPPY'),
   // ZappyLens — visual service search via OpenRouter (OpenAI-compatible gateway)
-  OPENROUTER_API_KEY:        Joi.string().default(''),   // empty → Lens disabled (503)
+  OPENROUTER_API_KEY:        Joi.string().allow('').default(''),   // empty → AI off: Lens 503, assistant unavailable, admin AI null (tests blank it)
   // Text models for admin analysis, tried in order; free ones by default (comma-separated).
   AI_TEXT_MODELS:            Joi.string().default('nvidia/nemotron-3-super-120b-a12b:free,openrouter/free'),
+  // ZappyOne Assistant (ai-support): the AI help chat for customers and pros. Uses OPENROUTER_API_KEY.
+  // Kill switch; false → the chat says it is unavailable and offers a ticket. Unset or empty: OFF in production
+  // (NODE_ENV=production) until someone sets it to true on purpose; on elsewhere (development, test).
+  // Only true/1 switch it on. Any other value (yes, on, a typo) means OFF and is flagged (aiSupportSwitch below):
+  // a mistake can neither switch the AI on nor stop the API from starting.
+  AI_SUPPORT_ENABLED:        Joi.string().trim().lowercase().allow('').optional(),
+  AI_SUPPORT_MODELS:         Joi.string().allow('').default(''),                     // comma-separated OpenRouter slugs, tried in order; empty → AI_TEXT_MODELS
+  AI_SUPPORT_TURN_BUDGET_MS: Joi.number().min(3000).max(28000).default(18000),       // whole answer, all model calls (app requests time out at 20 s)
+  AI_SUPPORT_MAX_TOKENS:     Joi.number().min(100).max(4000).default(700),
+  AI_SUPPORT_DAILY_LIMIT:    Joi.number().min(1).default(150),                       // model turns per account per day (India date)
+  AI_SUPPORT_PER_MINUTE:     Joi.number().min(1).default(12),                        // model turns per account per minute
+  // Outbound provider requests in ONE turn (tool round trips, fallback models, the retry without JSON mode). 0 = no cap
+  // beyond the turn's own (3 model calls x models x 2). The live smoke test sets 1: exactly one provider request.
+  AI_SUPPORT_MAX_ATTEMPTS_PER_TURN: Joi.number().integer().min(0).max(50).default(0),
+  // Platform-wide daily budget for the assistant, all accounts together, per UTC day (ai-support/budget.js).
+  // 0 switches a limit off; with BOTH off the assistant refuses to answer in production (no budget, no AI).
+  AI_SUPPORT_GLOBAL_DAILY_TOKENS: Joi.number().integer().min(0).default(2_000_000),
+  AI_SUPPORT_GLOBAL_DAILY_COST:   Joi.number().min(0).default(0),                    // in AI_SUPPORT_PRICING_CURRENCY; needs a price for every model
+  AI_SUPPORT_BUDGET_WARN_PCT:     Joi.number().min(1).max(100).default(80),          // ops alert once a day's use passes this share of a limit
+  // The turn's admission hold, taken before anything is saved: the first provider request draws on it and then holds the
+  // rest of ITS OWN computed maximum (ai-support/request-bound.js). Not a per-request estimate any more.
+  AI_SUPPORT_BUDGET_CALL_TOKENS:  Joi.number().integer().min(100).max(200_000).default(3000),
+  // The smallest answer worth asking for: a request whose max_tokens the budget cannot fund up to this is not sent.
+  AI_SUPPORT_MIN_OUTPUT_TOKENS:   Joi.number().integer().min(16).max(4000).default(256),
+  // Per-model token limits, as JSON: {"<model slug>":{"contextTokens":128000,"maxOutputTokens":4000}}. Optional; copy them
+  // from the provider's model page. A request that cannot fit a configured context window is trimmed, then refused.
+  AI_SUPPORT_MODEL_LIMITS:        Joi.string().allow('').default(''),
+  // Per-model prices, per 1 million tokens, as JSON: {"<model slug>":{"input":0.1,"output":0.4}}. Copy them from the
+  // provider's price list; nothing here is a default. A model without a price has no cost estimate (tokens are still counted).
+  AI_SUPPORT_PRICING:             Joi.string().allow('').default(''),
+  AI_SUPPORT_PRICING_CURRENCY:    Joi.string().trim().uppercase().length(3).default('USD'),
+  AI_SUPPORT_FAILURE_ALERT:       Joi.number().integer().min(1).default(5),          // failed assistant turns within 10 minutes that raise an ops alert
   LENS_MODEL_FAST:           Joi.string().default('google/gemini-2.5-flash'),       // cheap first-pass vision (OpenRouter slug)
   LENS_MODEL_SMART:          Joi.string().default('anthropic/claude-sonnet-4.6'),   // escalation for ambiguous scans
   LENS_CONFIDENCE_THRESHOLD: Joi.number().min(0).max(1).default(0.7),               // below → escalate to smart model
@@ -113,6 +145,15 @@ if (error) {
   console.error('Invalid env config:', error.message);
   process.exit(1);
 }
+
+/** AI_SUPPORT_ENABLED: { enabled, invalid }. Unset/empty → the default; true/1 on; false/0 off; anything else off. */
+function aiSupportSwitch(raw, nodeEnv) {
+  if (raw === undefined || raw === '') return { enabled: nodeEnv !== 'production', invalid: false };
+  if (raw === 'true' || raw === '1') return { enabled: true, invalid: false };
+  if (raw === 'false' || raw === '0') return { enabled: false, invalid: false };
+  return { enabled: false, invalid: true };
+}
+const aiSwitch = aiSupportSwitch(env.AI_SUPPORT_ENABLED, env.NODE_ENV);
 
 module.exports = {
   env: env.NODE_ENV,
@@ -187,6 +228,27 @@ module.exports = {
   ai: {
     apiKey: env.OPENROUTER_API_KEY,
     textModels: env.AI_TEXT_MODELS.split(',').map((m) => m.trim()).filter(Boolean),
+  },
+  aiSupport: {
+    enabled:      aiSwitch.enabled,
+    switchInvalid: aiSwitch.invalid, // AI_SUPPORT_ENABLED had a value that is not true/false/1/0: the assistant is off
+    models:       (env.AI_SUPPORT_MODELS || env.AI_TEXT_MODELS).split(',').map((m) => m.trim()).filter(Boolean),
+    turnBudgetMs: env.AI_SUPPORT_TURN_BUDGET_MS,
+    maxTokens:    env.AI_SUPPORT_MAX_TOKENS,
+    dailyLimit:   env.AI_SUPPORT_DAILY_LIMIT,
+    perMinute:    env.AI_SUPPORT_PER_MINUTE,
+    maxAttemptsPerTurn: env.AI_SUPPORT_MAX_ATTEMPTS_PER_TURN,
+    budget: {
+      dailyTokens: env.AI_SUPPORT_GLOBAL_DAILY_TOKENS,
+      dailyCost:   env.AI_SUPPORT_GLOBAL_DAILY_COST,
+      warnPct:     env.AI_SUPPORT_BUDGET_WARN_PCT,
+      callTokens:  env.AI_SUPPORT_BUDGET_CALL_TOKENS,
+      minOutputTokens: env.AI_SUPPORT_MIN_OUTPUT_TOKENS,
+    },
+    modelLimits:     env.AI_SUPPORT_MODEL_LIMITS,
+    pricing:         env.AI_SUPPORT_PRICING,
+    pricingCurrency: env.AI_SUPPORT_PRICING_CURRENCY,
+    failureAlert:    env.AI_SUPPORT_FAILURE_ALERT,
   },
   lens: {
     apiKey:              env.OPENROUTER_API_KEY,

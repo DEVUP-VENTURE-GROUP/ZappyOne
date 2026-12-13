@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { Pressable, RefreshControl, ScrollView, StyleSheet, View } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { AlertCircle, Clock, Headphones, HelpCircle, Mail, MessageCircle, Plus } from 'lucide-react-native';
+import { AlertCircle, ChevronRight, Clock, Headphones, HelpCircle, Mail, MessageCircle, Plus, Sparkles } from 'lucide-react-native';
 import { useGetMyTicketsQuery } from '@zappy/core/api';
 import { Button, EmptyState, LoadingState, ScreenHeader, Text } from '../components';
 import { RIPPLE } from '../lib/feedback';
@@ -42,6 +42,15 @@ export function SupportPage({ audience = 'customer', base = '/support', home = '
         right={<Button label={t('support.newTicket', 'New message')} size="small" icon={<Plus size={13} color="#fff" />} onPress={() => setShowNew(true)} />} />
       <ScrollView contentContainerStyle={[styles.body, { paddingBottom: insets.bottom + spacing.xl }]}
         refreshControl={<RefreshControl refreshing={isFetching && !isLoading} onRefresh={refetch} tintColor={zappy[500]} />}>
+        {/* The AI assistant first: it answers at once and hands over to the team as a ticket here. */}
+        <Pressable onPress={() => router.push(`${base}/assistant` as never)} android_ripple={RIPPLE} accessibilityRole="button" style={styles.assistant}>
+          <View style={styles.assistantIcon}><Sparkles size={18} color={zappy[600]} /></View>
+          <View style={styles.flex}>
+            <Text variant="bodySmall" weight="black">{t('support.assistant', 'Ask ZappyOne Assistant')}</Text>
+            <Text variant="caption" color={ink[500]}>{t('support.assistantHint', 'AI help in seconds, any time. A person takes over when you need one.')}</Text>
+          </View>
+          <ChevronRight size={16} color={ink[400]} />
+        </Pressable>
         <View style={styles.email}>
           <View style={styles.flex}>
             <Text variant="caption" weight="bold" color={zappy[200]}>{t('support.direct', 'OR WRITE TO US')}</Text>
@@ -92,6 +101,8 @@ const styles = StyleSheet.create({
   email: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.base, borderRadius: radius.large, backgroundColor: navy[900] },
   flex: { flex: 1, minWidth: 0 },
   links: { flexDirection: 'row', gap: spacing.sm },
+  assistant: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.base, borderRadius: radius.large, borderWidth: 1, borderColor: zappy[100], backgroundColor: zappy[50] },
+  assistantIcon: { width: 36, height: 36, borderRadius: radius.medium, alignItems: 'center', justifyContent: 'center', backgroundColor: colors.surface },
   link: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.base, borderRadius: radius.large, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   card: { gap: spacing.sm, padding: spacing.base, borderRadius: radius.large, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   awaiting: { borderColor: accent[100] },

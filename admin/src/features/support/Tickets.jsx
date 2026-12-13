@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { useAdminSupportTicketsQuery, useAdminReplyTicketMutation } from '@shared/services/api';
+import { useAdminSupportTicketsQuery, useAdminReplyTicketMutation, useAdminAiSupportConversationQuery, useAdminAiSupportTakeoverMutation, useAdminAiSupportReleaseMutation } from '@shared/services/api';
 import { SectionHeader, Card, PageLoader, Pagination, StatusBadge, Th, Td } from '../../ui/kit';
-import { MessageSquare, Send, Loader2, ChevronDown, ChevronUp } from 'lucide-react';
+import AiUsage from './AiUsage';
+import { MessageSquare, Send, Loader2, ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
 
 const PRIORITIES = { urgent: 'bg-red-100 text-red-700', high: 'bg-orange-100 text-orange-700', normal: 'bg-slate-100 text-slate-600', low: 'bg-green-100 text-green-700' };
 
@@ -11,6 +12,84 @@ const FROM = { admin: 'ZappyOne', user: 'Customer', worker: 'Pro', shop: 'Partne
 
 function PriorityBadge({ p }) {
   return <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full capitalize ${PRIORITIES[p] || PRIORITIES.normal}`}>{p}</span>;
+}
+
+const CLOSED_TICKET = ['resolved', 'closed'];
+
+/**
+ * The ZappyOne Assistant (AI) conversations behind a ticket. Loaded only when opened, through the
+ * ticket (the server never serves a conversation by its own id), and each read is audited.
+ * "Take over" stops the AI replying: the person's messages then arrive in this ticket. "Hand back"
+ * lets the AI answer again. The state shown after either comes from the server's answer, so the
+ * transcript is not re-read (each read is an audit entry).
+ */
+function AssistantTranscript({ ticketId, ticketStatus }) {
+  const [show, setShow] = useState(false);
+  const { data, isFetching, isError } = useAdminAiSupportConversationQuery(ticketId, { skip: !show });
+  const [takeover, takeoverState] = useAdminAiSupportTakeoverMutation();
+  const [release, releaseState] = useAdminAiSupportReleaseMutation();
+  const [states, setStates] = useState({});
+  const [actionError, setActionError] = useState(null);
+  const conversations = data?.conversations || [];
+  const stateOf = (c) => states[c._id] || c.handoff?.state || 'none';
+  // 'handing_back': the hand-back is still copying the team's last replies into the chat; it stays with the team until done.
+  const anyHuman = conversations.some(({ conversation }) => ['human_active', 'handing_back'].includes(stateOf(conversation)));
+  const busy = takeoverState.isLoading || releaseState.isLoading;
+  async function act(fn) {
+    setActionError(null);
+    try {
+      const out = await fn(ticketId).unwrap();
+      setStates((s) => ({ ...s, ...Object.fromEntries((out.conversations || []).map((c) => [c.id, c.state])) }));
+    } catch (e) {
+      setActionError(e?.data?.error || 'That did not work. Try again.');
+    }
+  }
+  return (
+    <div className="bg-violet-50/60 rounded-lg border border-violet-100 p-3">
+      <button type="button" onClick={() => setShow((v) => !v)} aria-expanded={show} className="flex items-center gap-1.5 text-xs font-bold text-violet-700">
+        <Sparkles size={12} /> {show ? 'Hide' : 'Show'} the AI assistant conversation
+      </button>
+      {show && (
+        <div className="mt-2 space-y-3">
+          {isFetching && <p className="text-xs text-slate-400">Loading…</p>}
+          {isError && <p className="text-xs text-red-600">Could not load the conversation.</p>}
+          {!isFetching && !isError && conversations.length === 0 && <p className="text-xs text-slate-500">No assistant conversation is linked to this ticket.</p>}
+          {conversations.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full ${anyHuman ? 'bg-amber-100 text-amber-800' : 'bg-violet-100 text-violet-700'}`}>
+                {anyHuman ? 'A team member is answering · AI paused' : 'AI is answering'}
+              </span>
+              {anyHuman
+                ? <button type="button" disabled={busy} onClick={() => act(release)} className="text-xs font-bold text-violet-700 underline disabled:opacity-50">Hand back to the assistant</button>
+                : <button type="button" disabled={busy || CLOSED_TICKET.includes(ticketStatus)} onClick={() => act(takeover)} title={CLOSED_TICKET.includes(ticketStatus) ? 'Reopen the ticket first' : 'The AI stops replying; their messages arrive in this ticket'} className="text-xs font-bold text-violet-700 underline disabled:opacity-50">Take over the chat</button>}
+              {actionError && <span className="text-xs text-red-600">{actionError}</span>}
+            </div>
+          )}
+          {conversations.map(({ conversation, messages }) => (
+            <div key={conversation._id} className="space-y-1.5">
+              {conversations.length > 1 && <p className="text-[10px] font-bold uppercase text-violet-700">{conversation.title || 'Conversation'} · {new Date(conversation.createdAt).toLocaleDateString('en-IN')}</p>}
+              {messages.length === 0 && <p className="text-xs text-slate-500">This conversation has no messages.</p>}
+              {/* Long conversations scroll inside the row instead of stretching the table. */}
+              <div className="max-h-96 overflow-y-auto space-y-1.5 pr-1">
+                {messages.map((m) => (
+                  <div key={m._id} className={`rounded-md px-2.5 py-1.5 text-xs ${m.role === 'user' ? 'bg-white border border-slate-100 mr-8' : m.role === 'team' ? 'bg-emerald-50 border border-emerald-100 ml-8' : 'bg-violet-100/60 ml-8'}`}>
+                    <p className="text-[10px] font-bold uppercase text-slate-500">
+                      {m.role === 'user' ? (FROM[conversation.owner?.kind] || 'Customer') : m.role === 'team' ? 'ZappyOne team (reply copied from the ticket)' : 'Assistant (AI)'}
+                      {m.toolsUsed?.length ? ` · looked up ${m.toolsUsed.join(', ')}` : ''}
+                      {m.kind === 'unavailable' ? ' · could not answer' : ''}
+                    </p>
+                    <p className="text-slate-700 whitespace-pre-line break-words">{m.text}</p>
+                    <p className="text-[10px] text-slate-400">{new Date(m.createdAt).toLocaleString('en-IN')}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+          <p className="text-[10px] text-slate-400">Sensitive numbers (Aadhaar, cards, bank, phone, OTPs) were removed before saving.</p>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function TicketRow({ ticket }) {
@@ -40,6 +119,7 @@ function TicketRow({ ticket }) {
         <Td>
           <p className="font-semibold text-slate-800 text-sm truncate max-w-[200px]">{ticket.subject}</p>
           <p className={`text-xs ${['feature_request', 'complaint'].includes(ticket.category) ? 'font-bold text-zappy-700' : 'text-slate-400'}`}>{TOPIC[ticket.category] || ticket.category}</p>
+          {ticket.source === 'ai_assistant' && <span className="mt-0.5 inline-flex items-center gap-1 rounded-full bg-violet-50 px-2 py-0.5 text-[10px] font-bold text-violet-700"><Sparkles size={10} /> Via AI assistant</span>}
         </Td>
         <Td><StatusBadge status={ticket.status} /></Td>
         <Td><PriorityBadge p={ticket.priority} /></Td>
@@ -58,6 +138,7 @@ function TicketRow({ ticket }) {
                 <p className="text-xs font-bold text-slate-500 mb-1">What they wrote{ticket.raiser?.phone ? ` · ${ticket.raiser.phone}` : ''}</p>
                 <p className="text-sm text-slate-700 whitespace-pre-line">{ticket.description}</p>
               </div>
+              {ticket.source === 'ai_assistant' && <AssistantTranscript ticketId={ticket._id} ticketStatus={ticket.status} />}
               {/* Thread */}
               {ticket.messages?.length > 0 && (
                 <div className="space-y-2">
@@ -133,6 +214,8 @@ export default function Support() {
         title="Support and feedback"
         subtitle={`${data?.total || 0} conversations from customers and partners: complaints, feature requests and help. Open one to reply; they get a push.`}
       />
+
+      <AiUsage />
 
       {/* Filters */}
       <div className="flex flex-wrap gap-2">

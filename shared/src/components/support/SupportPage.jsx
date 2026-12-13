@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   HeadphonesIcon, Plus, ChevronLeft, X, Clock, Send,
-  Loader2, CheckCircle2, MessageCircle, AlertCircle,
+  Loader2, CheckCircle2, MessageCircle, AlertCircle, Sparkles,
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import {
   useGetMyTicketsQuery, useGetTicketQuery,
-  useCreateTicketMutation, useAddTicketMessageMutation,
+  useCreateTicketMutation, useAddTicketMessageMutation, useAiSupportStatusQuery,
 } from '../../services/api';
 import { useLivePoll } from '../../hooks/useSocket';
 
@@ -321,6 +321,28 @@ function NewTicketForm({ audience, onClose, onCreated }) {
   );
 }
 
+/**
+ * The way in to the ZappyOne Assistant (AssistantPage, at <this page>/assistant). /status never calls a
+ * model; while the assistant is off the card says so, and tickets below keep working.
+ */
+function AssistantEntry() {
+  const nav = useNavigate();
+  const { pathname } = useLocation();
+  const { data: status } = useAiSupportStatusQuery();
+  const off = status && !status.enabled;
+  return (
+    <button type="button" onClick={() => nav(`${pathname.replace(/\/$/, '')}/assistant`)}
+      className="w-full bg-white rounded-2xl ring-1 ring-slate-100 p-4 text-left hover:bg-slate-50 transition flex items-center gap-3">
+      <span className="w-10 h-10 rounded-xl bg-zappy-50 flex items-center justify-center"><Sparkles size={18} className="text-zappy-600" /></span>
+      <span className="flex-1 min-w-0">
+        <span className="block font-bold text-sm text-slate-900">Ask the ZappyOne Assistant</span>
+        <span className="block text-xs text-slate-500">{off ? 'Resting right now. You can still raise a ticket below.' : 'AI help with bookings, payments and your account · a person when you need one'}</span>
+      </span>
+      <span className="text-[10px] font-bold text-blue-600">Open →</span>
+    </button>
+  );
+}
+
 // `audience` picks the topics (customer or partner); `backTo` is where the header's back goes. A notification link opens its conversation (?ticket=).
 export default function SupportPage({ audience = 'customer', backTo = '/profile' }) {
   const nav = useNavigate();
@@ -366,6 +388,7 @@ export default function SupportPage({ audience = 'customer', backTo = '/profile'
         </header>
 
         <div className="w-full max-w-2xl mx-auto px-4 pt-4 space-y-4">
+          <AssistantEntry />
           <div className="bg-zappy-900/80 border border-zappy-800/50 rounded-2xl p-4 text-white flex items-center justify-between">
             <div>
               <p className="text-xs font-bold text-zappy-300 uppercase tracking-wider">Direct Email Support</p>

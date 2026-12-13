@@ -43,6 +43,7 @@ const WalletPage          = lazy(() => import('../features/wallet/WalletPage'));
 const ReferralPage        = lazy(() => import('../features/wallet/ReferralPage'));
 const DisputesPage        = lazy(() => import('../features/support/DisputesPage'));
 const SupportPage         = lazy(() => import('@shared/components/support/SupportPage'));
+const AssistantPage       = lazy(() => import('@shared/components/support/AssistantPage'));
 const PaymentMethodsPage  = lazy(() => import('../features/account/PaymentMethodsPage'));
 const WorkerProfilePage     = lazy(() => import('../features/providers/WorkerProfilePage'));
 const EventsEntry                  = lazy(() => import('../features/events/EventsEntry'));
@@ -186,6 +187,8 @@ export default function App() {
         <Route path="/book/:service" element={<LegacyServiceRedirect />} />
         <Route path="/orders/:id" element={<RequireAuth role="user"><OrderTrackingPage /></RequireAuth>} />
         <Route path="/orders/:id/chat" element={<RequireAuth><ChatPage /></RequireAuth>} />
+        {/* The AI help chat owns a sticky composer, so it sits outside the bottom nav too. Customers only. */}
+        <Route path="/support/assistant" element={<RequireAuth role="user"><AssistantPage backTo="/support" ticketsPath="/support" /></RequireAuth>} />
         <Route path="/notifications" element={<RequireAuth role="user"><NotificationsPage /></RequireAuth>} />
         <Route path="/referral" element={<RequireAuth role="user"><ReferralPage /></RequireAuth>} />
         <Route path="/spending" element={<RequireAuth role="user"><SpendingPage /></RequireAuth>} />

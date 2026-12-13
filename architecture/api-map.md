@@ -130,3 +130,21 @@
 | PUT | /shield/fee-schedule | admin | Update fee schedule / harm scores / split % |
 | POST | /shield/trigger-payout | admin | Manually run payout for all closed weeks |
 | POST | /shield/fees/:id/write-off | admin | Write off a stale pending fee |
+
+## AI support assistant `/api/ai-support`
+| Method | Route | Auth | Purpose |
+|--------|-------|------|---------|
+| GET | /status | user/worker/shop/event_partner | Whether the assistant is answering |
+| GET | /conversations | user/worker/shop/event_partner | My assistant chats |
+| POST | /conversations | user/worker/shop/event_partner | Start a chat |
+| GET | /conversations/:id | user/worker/shop/event_partner | One chat. `?before=<cursor>` for the page before it, `?limit=1..200` (default 100); no cursor gives the latest page |
+| POST | /conversations/:id/messages | user/worker/shop/event_partner | Send a message (`text`, optional `clientMessageId` for safe retries). Goes to the team's ticket when the team has the chat |
+| POST | /conversations/:id/escalate | user/worker/shop/event_partner | Raise a ticket, or add to the open one |
+
+## AI support admin `/api/{slug}/support/ai`
+| Method | Route | Auth | Purpose |
+|--------|-------|------|---------|
+| GET | /tickets/:ticketId/conversations | admin | The chat behind a ticket |
+| POST | /tickets/:ticketId/takeover | admin | The team takes over the chat |
+| POST | /tickets/:ticketId/release | admin | Hand the chat back (409 while a hand-back is in progress) |
+| GET | /usage | admin | AI usage, cost and today's budget (counts only) |
