@@ -6,6 +6,8 @@
  */
 const BUILT = [
   /^\/$/, /^\/home$/, /^\/services$/, /^\/profile$/, /^\/orders$/, /^\/orders\/[\w-]+$/, /^\/track$/,
+  // The bottom bar's sections: ZO (home), Cleaning, Wash, Repair, Stores, Beauty.
+  /^\/(cleaning|wash|repairs|stores|beauty)$/,
   /^\/notifications$/, /^\/notification-prefs$/, /^\/account-security$/, /^\/faq$/, /^\/policy\/[\w-]+$/,
   /^\/support$/, /^\/support\/tickets\/[\w-]+$/, /^\/disputes(\/[\w-]+)?$/,
   /^\/wallet$/, /^\/spending$/, /^\/promos$/, /^\/rewards$/, /^\/referral$/,
@@ -22,7 +24,7 @@ const BUILT = [
  * catalogue, events and décor, help and policies, and the map picker home uses. Booking, bookings
  * and the account ask for sign-in first.
  */
-const PUBLIC = [/^\/$/, /^\/home$/, /^\/services$/, /^\/orders$/, /^\/track$/, /^\/profile$/, /^\/faq$/, /^\/policy\/[\w-]+$/, /^\/location\/picker$/, /^\/events(\/browse)?$/, /^\/events\/themes\/[\w-]+$/,
+const PUBLIC = [/^\/$/, /^\/home$/, /^\/(cleaning|wash|repairs|stores|beauty)$/, /^\/services$/, /^\/orders$/, /^\/track$/, /^\/profile$/, /^\/faq$/, /^\/policy\/[\w-]+$/, /^\/location\/picker$/, /^\/events(\/browse)?$/, /^\/events\/themes\/[\w-]+$/,
   // Repair flows and their categories: browse and price without an account; Confirm asks for sign-in.
   /^\/repair(\/(laptop|two-wheeler|four-wheeler|water-tank-care|bike-wash|car-wash|home-cleaning|electrician|plumbing|ac-service))?$/, /^\/repair\/category\/[\w-]+\/[\w-]+$/,
   // Every service by name, pet care, helping, shops and pros: seen before the OTP, which only booking asks for.

@@ -30,7 +30,8 @@ export function ComingSoonRow({ groups, loc }: { groups: HomeDomain[]; loc: { la
     try {
       await notify({ lat: loc.lat as number, lng: loc.lng as number, address: loc.primary || '', lineCode: s.code }).unwrap();
       setAsked((prev) => new Set(prev).add(s.code));
-      toast.success(`We will tell you when ${s.name.toLowerCase()} opens near you`);
+      // Honest: the server alerts only when a new area opens, not when one service gains a pro here.
+      toast.success('Request saved. Requests from here decide which pros we bring on next.');
     } catch (err) { toast.error(errText(err, 'Could not save that. Try again.')); }
   }
 
@@ -42,10 +43,10 @@ export function ComingSoonRow({ groups, loc }: { groups: HomeDomain[]; loc: { la
         <View style={styles.icon}><Icon size={22} strokeWidth={1.6} color={ink[500]} /></View>
         <Text variant="caption" weight="semibold" color={ink[700]} numberOfLines={2} style={styles.name}>{s.name}</Text>
         <Pressable onPress={() => !done && ask(s)} disabled={done} accessibilityRole="button"
-          accessibilityLabel={done ? `${s.name}: we will tell you` : `Notify me when ${s.name} opens here`}
+          accessibilityLabel={done ? `${s.name}: request saved` : `Request ${s.name} here`}
           style={[styles.bell, done && styles.bellDone]}>
           {done ? <Check size={11} color={ink[500]} /> : <Bell size={11} color={zappy[700]} />}
-          <Text variant="caption" weight="bold" color={done ? ink[500] : zappy[700]} style={styles.bellText}>{done ? 'Noted' : 'Notify me'}</Text>
+          <Text variant="caption" weight="bold" color={done ? ink[500] : zappy[700]} style={styles.bellText}>{done ? 'Requested' : 'Ask for it'}</Text>
         </Pressable>
       </View>
     );
@@ -56,7 +57,7 @@ export function ComingSoonRow({ groups, loc }: { groups: HomeDomain[]; loc: { la
       <View style={styles.head}>
         <View style={styles.flex}>
           <Text variant="body" weight="bold">Coming to your area</Text>
-          <Text variant="caption" color={ink[500]}>Not here yet. Tap the bell and we will tell you the day it opens.</Text>
+          <Text variant="caption" color={ink[500]}>Not offered at this address yet. Tap the bell to ask for it here.</Text>
         </View>
         {flat.length > FIRST ? (
           <Pressable onPress={() => setAll((v) => !v)} accessibilityRole="button" accessibilityState={{ expanded: all }} style={styles.more} hitSlop={6}>
