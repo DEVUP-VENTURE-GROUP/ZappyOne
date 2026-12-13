@@ -1,6 +1,6 @@
 import { Image, StyleSheet, View } from 'react-native';
 import { Tabs } from 'expo-router';
-import { Droplets, Flower2, Store, Wrench } from 'lucide-react-native';
+import { CalendarCheck, Droplets, Flower2, Wrench } from 'lucide-react-native';
 import { ZAPPY_MARK } from '@zappy/ui/components/ZappyLogo';
 import { useCurrentSeasonQuery } from '@zappy/core/api';
 import useFestiveLook from '@zappy/core/shared/useFestiveLook';
@@ -20,9 +20,9 @@ function BrandIcon({ focused, size }: { focused: boolean; size: number }) {
 }
 
 /**
- * Six tabs, in this order: ZO (Home), Cleaning, Wash, Repair, Stores, Beauty.
- * Bookings, Profile, All services and Track stay as routes without a button, opened
- * from the Home header, the profile menu and the live-job pill.
+ * Six tabs, in this order: ZO (Home), Cleaning, Wash, Repair, Beauty, Bookings.
+ * Stores, Profile, All services and Track stay as routes without a button, opened
+ * from the Home hero, the Home header and the live-job pill.
  *
  * One bar on every platform (ZappyTabBar): iOS's native tab bar folds a sixth
  * tab into "More" on a phone. On iOS 26 it sits on Liquid Glass. A festival
@@ -49,10 +49,10 @@ export default function CustomerTabs() {
         <Tabs.Screen name="cleaning" options={{ title: 'Cleaning', tabBarAccessibilityLabel: of('Cleaning', 2), tabBarIcon: ({ color }) => <VacuumIcon color={color} size={21} /> }} />
         <Tabs.Screen name="wash" options={{ title: 'Wash', tabBarAccessibilityLabel: of('Wash', 3), tabBarIcon: ({ color }) => <Droplets color={color} size={21} /> }} />
         <Tabs.Screen name="repairs" options={{ title: 'Repair', tabBarAccessibilityLabel: of('Repair', 4), tabBarIcon: ({ color }) => <Wrench color={color} size={21} /> }} />
-        <Tabs.Screen name="stores" options={{ title: t('nav.storesTab', 'Stores'), tabBarAccessibilityLabel: of(t('nav.storesTab', 'Stores'), 5), tabBarIcon: ({ color }) => <Store color={color} size={21} /> }} />
-        <Tabs.Screen name="beauty" options={{ title: 'Beauty', tabBarAccessibilityLabel: of('Beauty', 6), tabBarIcon: ({ color }) => <Flower2 color={color} size={21} /> }} />
+        <Tabs.Screen name="beauty" options={{ title: 'Beauty', tabBarAccessibilityLabel: of('Beauty', 5), tabBarIcon: ({ color }) => <Flower2 color={color} size={21} /> }} />
+        <Tabs.Screen name="orders" options={{ title: t('nav.bookings', 'Bookings'), tabBarAccessibilityLabel: of(t('nav.bookings', 'Bookings'), 6), tabBarIcon: ({ color }) => <CalendarCheck color={color} size={21} /> }} />
+        <Tabs.Screen name="stores" options={HIDDEN} />
         <Tabs.Screen name="services" options={HIDDEN} />
-        <Tabs.Screen name="orders" options={HIDDEN} />
         <Tabs.Screen name="profile" options={HIDDEN} />
         <Tabs.Screen name="track" options={HIDDEN} />
       </Tabs>
@@ -67,7 +67,7 @@ export default function CustomerTabs() {
 const of = (label: string, n: number) => `${label}, tab, ${n} of 6`;
 const HIDDEN = { tabBarButton: () => null, tabBarItemStyle: { display: 'none' as const } };
 
-const VISIBLE = ['index', 'cleaning', 'wash', 'repairs', 'stores', 'beauty'];
+const VISIBLE = ['index', 'cleaning', 'wash', 'repairs', 'beauty', 'orders'];
 
 const styles = StyleSheet.create({
   festiveBack: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderRadius: 30, overflow: 'hidden' },

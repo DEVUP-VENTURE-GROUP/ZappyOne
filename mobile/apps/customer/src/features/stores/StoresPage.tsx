@@ -244,7 +244,7 @@ const styles = StyleSheet.create({
   dim: { opacity: 0.6 },
   card: { borderRadius: 20, backgroundColor: '#fff', overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: slate[200] },
   cover: { height: 140, backgroundColor: slate[100] },
-  fill: { width: '100%', height: '100%' },
+  fill: { width: '100%' as const, height: '100%' as const },
   monogramBox: { alignItems: 'center', justifyContent: 'center' },
   monogram: { fontSize: 40, lineHeight: 50, letterSpacing: 1, opacity: 0.95 },
   openPill: { position: 'absolute', left: 10, top: 10, flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 9, height: 24, borderRadius: 12 },

@@ -69,7 +69,7 @@ const styles = StyleSheet.create({
   widePhoto: { aspectRatio: 2.4 },
   card: { borderRadius: 18, backgroundColor: '#fff', overflow: 'hidden', borderWidth: StyleSheet.hairlineWidth, borderColor: slate[200], shadowColor: '#0A1F44', shadowOpacity: 0.06, shadowRadius: 10, shadowOffset: { width: 0, height: 4 }, elevation: 2 },
   photoBox: { aspectRatio: 1.25, backgroundColor: slate[100] },
-  photo: { width: '100%', height: '100%' },
+  photo: { width: '100%' as const, height: '100%' as const },
   mutedPhoto: { opacity: 0.55 },
   noPhoto: { alignItems: 'center', justifyContent: 'center' },
   popular: { backgroundColor: '#FF8A00' },

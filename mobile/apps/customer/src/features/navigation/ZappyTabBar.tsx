@@ -9,7 +9,7 @@
  * the wrong tab.
  */
 import { useEffect, useRef, type ReactNode } from 'react';
-import { Pressable, StyleSheet, View, type LayoutChangeEvent } from 'react-native';
+import { Pressable, StyleSheet, View, type LayoutChangeEvent, type ViewStyle } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { Easing, useAnimatedStyle, useReducedMotion, useSharedValue, withTiming, type SharedValue } from 'react-native-reanimated';
 import { FROSTED, GlassSurface, LIQUID_GLASS } from '@zappy/ui/components/Glass';
@@ -116,7 +116,7 @@ export function ZappyTabBar({ state, descriptors, emitter, navigateToTab, visibl
 }
 
 const styles = StyleSheet.create({
-  bar: { ...FROSTED, marginHorizontal: 10, height: 64, borderRadius: BAR_RADIUS, borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(15,23,42,0.08)', overflow: 'hidden' },
+  bar: { ...FROSTED, marginHorizontal: 10, height: 64, borderRadius: BAR_RADIUS, borderWidth: StyleSheet.hairlineWidth, borderColor: 'rgba(15,23,42,0.08)', overflow: 'hidden' } as ViewStyle,
   barGlass: { backgroundColor: 'transparent', borderWidth: 0 },
   fill: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0 },
   row: { flex: 1, flexDirection: 'row', paddingHorizontal: 5, paddingVertical: 6 },

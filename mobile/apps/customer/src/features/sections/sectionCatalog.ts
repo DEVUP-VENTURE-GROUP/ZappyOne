@@ -86,9 +86,10 @@ export const SECTIONS: Record<SectionKey, SectionDef> = {
     choices: [{
       key: 'all', label: 'All',
       groups: [
+        { title: 'Electrician, plumber & AC', codes: ['electrical', 'plumbing', 'appliance'] },
         { title: 'Phones & laptops', codes: ['mobile_repair', 'laptop_repair'] },
         { title: 'Appliances', codes: ['appliance_repair', 'appliance_install', 'ro_service'] },
-        { title: 'Around the home', codes: ['carpentry', 'locks_mounting', 'painting'] },
+        { title: 'Around the home', codes: ['carpentry', 'locks_mounting', 'handyman'] },
         { title: 'Vehicles', codes: ['two_wheeler', 'four_wheeler'] },
       ],
     }],
