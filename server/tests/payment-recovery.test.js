@@ -735,3 +735,81 @@ test('admin wallet/adjust with cfOrderId routes through unified payment reconcil
   expect(auditSpy).toHaveBeenCalledTimes(2);
   auditSpy.mockRestore();
 });
+
+test('POST /payments/:cfOrderId/reconcile-wallet handles in-flight recovery and repeat calls with one credit', async () => {
+  const express = require('express');
+  const request = require('supertest');
+  const paymentsRouter = require('../src/modules/admin/routes/payments.routes');
+  const auditService = require('../src/modules/admin/audit.service');
+  const auditSpy = jest.spyOn(auditService, 'fromRequest').mockResolvedValue(null);
+
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_http_1',
+    cfPaymentId: 'cf_rec_http_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+  });
+
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => { req.auth = { sub: String(adminId) }; next(); });
+  app.use('/api/admin', paymentsRouter);
+  app.use((err, _req, res, _next) => res.status(err.status || 500).json({ error: err.message, code: err.code }));
+
+  let releaseWorker;
+  const workerPaused = new Promise((resolve) => { releaseWorker = resolve; });
+  let workerEntered;
+  const workerReady = new Promise((resolve) => { workerEntered = resolve; });
+
+  const realApply = walletService.apply;
+  const spy = jest.spyOn(walletService, 'apply').mockImplementationOnce(async (args) => {
+    workerEntered();
+    await workerPaused;
+    return realApply(args);
+  });
+
+  const workerPromise = payments.handleWebhook(webhook('zpy_rec_http_1', 'cf_rec_http_1', 15));
+  await workerReady;
+
+  const first = await request(app)
+    .post('/api/admin/payments/zpy_rec_http_1/reconcile-wallet')
+    .send({ notes: 'Admin clicked Reconcile wallet top-up' });
+  expect(first.status).toBe(200);
+  expect(first.body).toMatchObject({
+    ok: true,
+    action: 'reconciled_and_credited',
+    alreadyApplied: false,
+    idempotencyKey: 'topup:cf_rec_http_1',
+    newBalancePaise: 1500,
+  });
+
+  releaseWorker();
+  const workerResult = await workerPromise;
+  spy.mockRestore();
+  expect(workerResult).toMatchObject({ ok: true, action: 'already_applied' });
+
+  const repeat = await request(app)
+    .post('/api/admin/payments/zpy_rec_http_1/reconcile-wallet')
+    .send({ notes: 'Repeat click' });
+  expect(repeat.status).toBe(200);
+  expect(repeat.body).toMatchObject({
+    ok: true,
+    action: 'already_reconciled',
+    alreadyApplied: true,
+    idempotencyKey: 'topup:cf_rec_http_1',
+    newBalancePaise: 1500,
+  });
+
+  expect(await walletService.reconcile({ kind: 'user', id: userId })).toMatchObject({ matched: true, balance: 1500 });
+  const succeeded = await Transaction.find({ 'owner.kind': 'user', 'owner.id': userId, status: 'succeeded' }).lean();
+  expect(succeeded).toHaveLength(1);
+  expect(succeeded[0].idempotencyKey).toBe('topup:cf_rec_http_1');
+  expect(auditSpy).toHaveBeenCalledTimes(2);
+  auditSpy.mockRestore();
+});

@@ -41,7 +41,10 @@ export default function Wallet() {
 
       {/* Manual adjust */}
       <Card className="p-6">
-        <h3 className="text-sm font-bold text-slate-700 mb-4">Manual Credit / Debit</h3>
+        <h3 className="text-sm font-bold text-slate-700 mb-2">Manual Credit / Debit</h3>
+        <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+          For <strong>unrelated corrections only</strong> (bonuses, penalties, manual adjustments). Do <strong>not</strong> use this form to reconcile a stuck or failed wallet top-up payment — open <strong>Money → Payments → Needs action</strong> and click <strong>Reconcile wallet top-up</strong> so the credit is linked to the payment ID and cannot be applied twice.
+        </div>
         <div className="grid sm:grid-cols-2 gap-4">
           <FormRow label="Account Type">
             <Select {...f('kind')}>

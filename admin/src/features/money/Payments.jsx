@@ -5,6 +5,7 @@ import {
   useAdminPaymentsQuery, useAdminPaymentsSummaryQuery,
   useAdminRetryRefundMutation, useAdminMarkRefundedMutation, useAdminReconcilePaymentMutation,
 } from '@shared/services/api';
+import { useAdminReconcileWalletTopupMutation } from './paymentReconcileApi';
 import { SectionHeader, Card, StatCard, StatusBadge, Th, Td, EmptyState, Pagination, PageLoader, fmt, fmtDate } from '../../ui/kit';
 
 const STATUSES = ['', 'captured', 'created', 'failed', 'refunded', 'expired'];
@@ -42,6 +43,7 @@ export default function Payments() {
   const [retry, { isLoading: retrying }] = useAdminRetryRefundMutation();
   const [markRefunded, { isLoading: marking }] = useAdminMarkRefundedMutation();
   const [reconcile, { isLoading: reconciling }] = useAdminReconcilePaymentMutation();
+  const [reconcileWallet, { isLoading: reconcilingWallet }] = useAdminReconcileWalletTopupMutation();
 
   const setFilter = (k, v) => { setFilters((f) => ({ ...f, [k]: v })); setPage(1); };
 
@@ -62,12 +64,29 @@ export default function Payments() {
     } catch (err) { toast.error(err?.data?.error || 'Could not record the refund'); }
   }
 
-  async function doReconcile(p) {
-    const notes = window.prompt('What was done to fix this payment? (kept in the audit log)');
+  async function doReconcileWallet(p) {
+    const notes = window.prompt('Optional note for the audit log (credits this wallet top-up once using its payment ID, or confirms if already applied):', '');
+    if (notes === null) return;
+    try {
+      const res = await reconcileWallet({ cfOrderId: p.cfOrderId, notes: notes.trim() }).unwrap();
+      if (res.alreadyApplied) {
+        const why = res.action === 'already_reconciled' ? 'already reconciled' : 'already applied by recovery';
+        toast.success(`Already applied (${why}) — balance is ${fmt(res.newBalancePaise)}. No second credit added.`);
+      } else {
+        toast.success(`Wallet top-up credited and reconciled — new balance: ${fmt(res.newBalancePaise)}`);
+      }
+    } catch (err) { toast.error(err?.data?.error || 'Could not reconcile wallet top-up'); }
+  }
+
+  async function doReconcile(p, { closeWithoutCredit = false } = {}) {
+    const promptText = closeWithoutCredit
+      ? 'Close WITHOUT crediting the wallet. Only continue if this payment was already resolved outside the wallet. Note for the audit log:'
+      : 'What was done to fix this payment? (kept in the audit log)';
+    const notes = window.prompt(promptText);
     if (notes === null) return;
     try {
       await reconcile({ cfOrderId: p.cfOrderId, notes }).unwrap();
-      toast.success('Marked as fixed');
+      toast.success(closeWithoutCredit ? 'Closed without wallet credit' : 'Marked as fixed');
     } catch (err) { toast.error(err?.data?.error || 'Could not update'); }
   }
 
@@ -121,6 +140,17 @@ export default function Payments() {
                         Refunded by bank
                       </button>
                     </>
+                  ) : p.purpose === 'wallet_topup' && p.status === 'captured' ? (
+                    <>
+                      <button type="button" onClick={() => doReconcileWallet(p)} disabled={reconcilingWallet || reconciling}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 flex items-center gap-1 disabled:opacity-50">
+                        <CheckCircle2 size={12} /> Reconcile wallet top-up
+                      </button>
+                      <button type="button" onClick={() => doReconcile(p, { closeWithoutCredit: true })} disabled={reconciling || reconcilingWallet}
+                        className="text-xs font-bold px-3 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+                        Close without credit
+                      </button>
+                    </>
                   ) : (
                     <button type="button" onClick={() => doReconcile(p)} disabled={reconciling}
                       className="text-xs font-bold px-3 py-1.5 rounded-lg bg-slate-900 text-white hover:bg-slate-800 flex items-center gap-1 disabled:opacity-50">
@@ -155,7 +185,7 @@ export default function Payments() {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead><tr><Th>When</Th><Th>For</Th><Th>Customer</Th><Th right>Amount</Th><Th>Status</Th><Th>Refund</Th></tr></thead>
+              <thead><tr><Th>When</Th><Th>For</Th><Th>Customer</Th><Th right>Amount</Th><Th>Status</Th><Th>Refund</Th><Th right>Action</Th></tr></thead>
               <tbody className="divide-y divide-slate-100">
                 {data.items.map((p) => (
                   <tr key={p.id}>
@@ -165,6 +195,14 @@ export default function Payments() {
                     <Td right mono>{fmt(p.amountPaise)}</Td>
                     <Td><StatusBadge status={p.status} /></Td>
                     <Td>{p.refund ? <><StatusBadge status={p.refund.status} /> <span className="text-[11px] text-slate-500">{fmt(p.refund.amountPaise)}</span></> : '-'}</Td>
+                    <Td right>
+                      {p.purpose === 'wallet_topup' && p.status === 'captured' && p.needsReconciliation ? (
+                        <button type="button" onClick={() => doReconcileWallet(p)} disabled={reconcilingWallet}
+                          className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap">
+                          Reconcile wallet top-up
+                        </button>
+                      ) : <span className="text-xs text-slate-300">-</span>}
+                    </Td>
                   </tr>
                 ))}
               </tbody>
