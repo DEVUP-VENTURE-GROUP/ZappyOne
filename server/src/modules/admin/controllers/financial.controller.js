@@ -4,7 +4,7 @@ async function adjustWallet(req, res, next) {
   try {
     const walletService = require('../../wallet/wallet.service');
     const Transaction = require('../../payment/transaction.model');
-    const { kind, id, type, amountPaise, description } = req.body;
+    const { kind, id, type, amountPaise, description, cfOrderId } = req.body;
 
     if (!['user', 'worker'].includes(kind)) {
       return res.status(400).json({ error: 'kind must be user or worker' });
@@ -16,6 +16,47 @@ async function adjustWallet(req, res, next) {
       return res
         .status(400)
         .json({ error: 'amountPaise must be a positive integer' });
+    }
+
+    // Payment-linked manual adjustments MUST go through the unified payment
+    // reconciliation path so both manual and automatic credits claim the exact
+    // same durable `topup:<cfPaymentId>` key before moving money.
+    if (cfOrderId) {
+      if (type !== 'credit') {
+        return res.status(400).json({ error: 'Payment reconciliation adjustments must be a credit' });
+      }
+      const paymentAdmin = require('../../payment/payment-admin.service');
+      const result = await paymentAdmin.reconcileWalletTopup({
+        cfOrderId,
+        adminId: req.auth.sub,
+        notes: description || '',
+        kind,
+        id,
+        amountPaise,
+      });
+      await auditService.fromRequest(
+        req,
+        'admin.payment_reconciled_wallet',
+        { kind, id },
+        null,
+        {
+          cfOrderId,
+          idempotencyKey: result.idempotencyKey,
+          amountPaise,
+          description,
+          alreadyApplied: result.alreadyApplied,
+          action: result.action,
+        },
+      );
+      return res.json({
+        transaction: result.transaction,
+        newBalancePaise: result.wallet.balancePaise,
+        newBalanceRupees: Math.round(result.wallet.balancePaise / 100),
+        alreadyApplied: result.alreadyApplied,
+        action: result.action,
+        cfOrderId,
+        idempotencyKey: result.idempotencyKey,
+      });
     }
 
     const reason =

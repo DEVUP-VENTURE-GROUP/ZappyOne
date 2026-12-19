@@ -318,8 +318,13 @@ async function transfer({ from, to, amountPaise, reason, transferId, description
  * or future recovery worker can apply it after manual reconciliation.
  * If the key is already in `appliedOpKeys`, returns `{ closed: false, alreadyApplied: true }`.
  */
+/** Canonical durable idempotency key shared by automatic and manual wallet top-up reconciliation. */
+const topupIdempotencyKey = (paymentId) => `topup:${String(paymentId)}`;
+
 async function closeOp({ kind, id, idempotencyKey }) {
   if (!idempotencyKey) throw Object.assign(new Error('idempotencyKey is required'), { code: 'WALLET_NO_IDEMPOTENCY' });
+  const existingTxn = await Transaction.findOne({ idempotencyKey }).select('status').lean();
+  if (existingTxn?.status === 'succeeded') return { closed: false, alreadyApplied: true };
   await getOrCreate({ kind, id });
   const updated = await Wallet.findOneAndUpdate(
     {
@@ -344,6 +349,7 @@ async function reopenOp({ kind, id, idempotencyKey }) {
 }
 
 module.exports = {
+  topupIdempotencyKey,
   getOrCreate,
   apply,
   closeOp,

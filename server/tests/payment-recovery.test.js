@@ -526,3 +526,212 @@ test('manual closure also blocks a worker paused after inserting a pending walle
   const autoTxn = await Transaction.findOne({ idempotencyKey: 'topup:cf_rec_mid_1' }).lean();
   expect(autoTxn.status).toBe('reversed');
 });
+
+test('unified wallet reconciliation (order A): manual credit before closure blocks racing worker from double-crediting', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_uni_a',
+    cfPaymentId: 'cf_rec_uni_a',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+  });
+
+  // Pause the automatic worker right BEFORE its walletService.apply() call.
+  let releaseWorker;
+  const workerPaused = new Promise((resolve) => { releaseWorker = resolve; });
+  let workerEntered;
+  const workerReady = new Promise((resolve) => { workerEntered = resolve; });
+
+  const realApply = walletService.apply;
+  const spy = jest.spyOn(walletService, 'apply').mockImplementationOnce(async (args) => {
+    workerEntered();
+    await workerPaused;
+    return realApply(args);
+  });
+
+  const workerPromise = payments.handleWebhook(webhook('zpy_rec_uni_a', 'cf_rec_uni_a', 15));
+  await workerReady;
+
+  // Also pause PaymentIntent closure right after the operator's wallet write so
+  // the racing worker runs in the EXACT gap before reconciledAt is persisted.
+  const origFindOneAndUpdate = PaymentIntent.findOneAndUpdate.bind(PaymentIntent);
+  let releaseClose;
+  const closePaused = new Promise((resolve) => { releaseClose = resolve; });
+  let closeEntered;
+  const closeReady = new Promise((resolve) => { closeEntered = resolve; });
+  const closeSpy = jest.spyOn(PaymentIntent, 'findOneAndUpdate').mockImplementationOnce(async (...args) => {
+    closeEntered();
+    await closePaused;
+    return origFindOneAndUpdate(...args);
+  });
+
+  const opPromise = paymentAdmin.reconcileWalletTopup({
+    cfOrderId: 'zpy_rec_uni_a',
+    adminId,
+    notes: 'Manual credit while worker in flight',
+  });
+  await closeReady;
+
+  // Worker wakes up BEFORE PaymentIntent.reconciledAt is saved!
+  releaseWorker();
+  const workerResult = await workerPromise;
+  spy.mockRestore();
+  expect(workerResult.ok).toBe(true);
+
+  // Now operator finishes closing PaymentIntent.
+  releaseClose();
+  const opResult = await opPromise;
+  closeSpy.mockRestore();
+  expect(opResult).toMatchObject({ ok: true, action: 'reconciled_and_credited', alreadyApplied: false });
+
+  // Repeat operator call reports existing reconciliation instead of crediting again.
+  const repeat = await paymentAdmin.reconcileWalletTopup({ cfOrderId: 'zpy_rec_uni_a', adminId, notes: 'Repeat' });
+  expect(repeat).toMatchObject({ ok: true, action: 'already_reconciled', alreadyApplied: true });
+
+  const wallet = await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean();
+  expect(wallet.balancePaise).toBe(1500);
+  expect(await walletService.reconcile({ kind: 'user', id: userId })).toMatchObject({ matched: true, balance: 1500 });
+
+  const succeeded = await Transaction.find({ 'owner.kind': 'user', 'owner.id': userId, status: 'succeeded' }).lean();
+  expect(succeeded).toHaveLength(1);
+  expect(succeeded[0].idempotencyKey).toBe('topup:cf_rec_uni_a');
+  expect(succeeded[0].amountPaise).toBe(1500);
+
+  const after = await PaymentIntent.findOne({ cfOrderId: 'zpy_rec_uni_a' }).lean();
+  expect(after.appliedAt).toBeTruthy();
+  expect(after.reconciledAt).toBeTruthy();
+  expect(after.reconciliationRequired).toBe(false);
+  expect(after.applyingToken).toBeUndefined();
+});
+
+test('unified wallet reconciliation (order B): worker credit before appliedAt causes operator to report already_applied', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_uni_b',
+    cfPaymentId: 'cf_rec_uni_b',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+  });
+
+  // Worker completes the REAL wallet credit, then pauses before setting PaymentIntent.appliedAt.
+  let releaseWorker;
+  const workerPaused = new Promise((resolve) => { releaseWorker = resolve; });
+  let workerCredited;
+  const creditedReady = new Promise((resolve) => { workerCredited = resolve; });
+
+  const realApply = walletService.apply;
+  const spy = jest.spyOn(walletService, 'apply').mockImplementationOnce(async (args) => {
+    const out = await realApply(args);
+    workerCredited();
+    await workerPaused;
+    return out;
+  });
+
+  const workerPromise = payments.handleWebhook(webhook('zpy_rec_uni_b', 'cf_rec_uni_b', 15));
+  await creditedReady;
+
+  // Operator runs BEFORE worker marks appliedAt — must NOT credit a second time.
+  const opResult = await paymentAdmin.reconcileWalletTopup({
+    cfOrderId: 'zpy_rec_uni_b',
+    adminId,
+    notes: 'Operator clicked while worker finishing',
+  });
+  expect(opResult).toMatchObject({ ok: true, action: 'already_applied', alreadyApplied: true });
+
+  releaseWorker();
+  const workerResult = await workerPromise;
+  spy.mockRestore();
+  expect(workerResult.ok).toBe(true);
+
+  const wallet = await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean();
+  expect(wallet.balancePaise).toBe(1500);
+  expect(await walletService.reconcile({ kind: 'user', id: userId })).toMatchObject({ matched: true, balance: 1500 });
+
+  const succeeded = await Transaction.find({ 'owner.kind': 'user', 'owner.id': userId, status: 'succeeded' }).lean();
+  expect(succeeded).toHaveLength(1);
+  expect(succeeded[0].idempotencyKey).toBe('topup:cf_rec_uni_b');
+  expect(succeeded[0].amountPaise).toBe(1500);
+
+  const after = await PaymentIntent.findOne({ cfOrderId: 'zpy_rec_uni_b' }).lean();
+  expect(after.appliedAt).toBeTruthy();
+  expect(after.reconciledAt).toBeTruthy();
+  expect(after.reconciliationRequired).toBe(false);
+  expect(after.applyingToken).toBeUndefined();
+});
+
+test('admin wallet/adjust with cfOrderId routes through unified payment reconciliation and enforces debit/amount checks', async () => {
+  const financialCtrl = require('../src/modules/admin/controllers/financial.controller');
+  const auditService = require('../src/modules/admin/audit.service');
+  const auditSpy = jest.spyOn(auditService, 'fromRequest').mockResolvedValue(null);
+
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_adj_1',
+    cfPaymentId: 'cf_rec_adj_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+  });
+
+  const makeRes = () => {
+    const res = { statusCode: 200, body: null };
+    res.status = (c) => { res.statusCode = c; return res; };
+    res.json = (b) => { res.body = b; return res; };
+    return res;
+  };
+
+  // Debit tied to cfOrderId is refused.
+  const debitRes = makeRes();
+  await financialCtrl.adjustWallet(
+    { body: { kind: 'user', id: String(userId), type: 'debit', amountPaise: 1500, cfOrderId: 'zpy_rec_adj_1' }, auth: { sub: String(adminId) } },
+    debitRes,
+    (err) => { throw err; },
+  );
+  expect(debitRes.statusCode).toBe(400);
+
+  // First credit reconciles and credits once.
+  const res1 = makeRes();
+  await financialCtrl.adjustWallet(
+    { body: { kind: 'user', id: String(userId), type: 'credit', amountPaise: 1500, description: 'Matched bank txn', cfOrderId: 'zpy_rec_adj_1' }, auth: { sub: String(adminId) } },
+    res1,
+    (err) => { throw err; },
+  );
+  expect(res1.body).toMatchObject({ newBalancePaise: 1500, alreadyApplied: false, action: 'reconciled_and_credited', idempotencyKey: 'topup:cf_rec_adj_1' });
+
+  // Second call reports already applied with same balance.
+  const res2 = makeRes();
+  await financialCtrl.adjustWallet(
+    { body: { kind: 'user', id: String(userId), type: 'credit', amountPaise: 1500, cfOrderId: 'zpy_rec_adj_1' }, auth: { sub: String(adminId) } },
+    res2,
+    (err) => { throw err; },
+  );
+  expect(res2.body).toMatchObject({ newBalancePaise: 1500, alreadyApplied: true, action: 'already_reconciled', idempotencyKey: 'topup:cf_rec_adj_1' });
+
+  // Mismatched amount is refused.
+  let mismatchErr = null;
+  await financialCtrl.adjustWallet(
+    { body: { kind: 'user', id: String(userId), type: 'credit', amountPaise: 999, cfOrderId: 'zpy_rec_adj_1' }, auth: { sub: String(adminId) } },
+    makeRes(),
+    (err) => { mismatchErr = err; },
+  );
+  expect(mismatchErr).toMatchObject({ status: 400, code: 'AMOUNT_MISMATCH' });
+
+  expect(await walletService.reconcile({ kind: 'user', id: userId })).toMatchObject({ matched: true, balance: 1500 });
+  expect(await Transaction.find({ 'owner.kind': 'user', 'owner.id': userId, status: 'succeeded' }).lean()).toHaveLength(1);
+  expect(auditSpy).toHaveBeenCalledTimes(2);
+  auditSpy.mockRestore();
+});

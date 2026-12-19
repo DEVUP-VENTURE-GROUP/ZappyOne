@@ -393,6 +393,7 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
     return { ok: false, action: 'amount_mismatch' };
   }
 
+  let walletRes = null;
   try {
     if (intent.purpose === 'subscription') {
       await subscriptionService.activateFromPayment({
@@ -418,13 +419,13 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
       await require('../worker/dues-pay').applyPaid({ owner: intent.owner, amountPaise: intent.amountPaise, paymentId: effectivePaymentId, intentId: intent._id });
 
     } else if (intent.purpose === 'wallet_topup') {
-      await walletService.apply({
+      walletRes = await walletService.apply({
         kind: intent.owner.kind,
         id: intent.owner.id,
         type: 'credit',
         amountPaise: intent.amountPaise,
         reason: Transaction.REASONS.WALLET_TOPUP,
-        idempotencyKey: `topup:${effectivePaymentId}`,
+        idempotencyKey: walletService.topupIdempotencyKey(effectivePaymentId),
         refs: { paymentIntentId: intent._id },
         description: 'Wallet top-up',
       });
@@ -473,6 +474,10 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
       }
     );
     if (!applied.matchedCount) {
+      if (walletRes?.deduped) {
+        logger.info({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Wallet top-up already applied via shared payment key');
+        return { ok: true, action: 'already_applied', purpose: intent.purpose };
+      }
       logger.warn({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Lease lost or manually closed before marking applied');
       return { ok: true, action: 'lease_lost', purpose: intent.purpose };
     }
