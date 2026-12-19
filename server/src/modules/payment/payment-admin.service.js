@@ -172,12 +172,28 @@ async function markRefundedManually({ cfOrderId, reference, adminId }) {
 
 /** A captured payment whose side-effects failed was fixed by hand; close it. */
 async function markReconciled({ cfOrderId, adminId, notes = '' }) {
+  const now = new Date();
   const intent = await PaymentIntent.findOneAndUpdate(
-    { cfOrderId, reconciliationRequired: true, reconciledAt: { $exists: false } },
-    { $set: { reconciledAt: new Date(), reconciledBy: adminId }, $push: { events: { event: 'reconciled', payload: { notes, adminId: String(adminId) } } } },
+    {
+      cfOrderId,
+      reconciliationRequired: true,
+      reconciledAt: { $exists: false },
+      $or: [{ applyingUntil: { $exists: false } }, { applyingUntil: null }, { applyingUntil: { $lte: now } }],
+    },
+    {
+      $set: { reconciledAt: now, reconciledBy: adminId, manualReviewRequired: false },
+      $unset: { applyingUntil: '', applyingToken: '', nextRetryAt: '' },
+      $push: { events: { event: 'reconciled', payload: { notes, adminId: String(adminId) } } },
+    },
     { new: true },
   );
-  if (!intent) throw httpError('Nothing to reconcile on this payment', 409, 'NOT_PENDING');
+  if (!intent) {
+    const existing = await PaymentIntent.findOne({ cfOrderId }).select('reconciliationRequired reconciledAt applyingUntil').lean();
+    if (existing && existing.reconciliationRequired && !existing.reconciledAt && existing.applyingUntil && existing.applyingUntil > now) {
+      throw httpError('A payment recovery attempt is currently running. Wait a moment and try again.', 409, 'APPLY_IN_PROGRESS');
+    }
+    throw httpError('Nothing to reconcile on this payment', 409, 'NOT_PENDING');
+  }
   return intent;
 }
 

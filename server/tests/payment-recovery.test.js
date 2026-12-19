@@ -12,6 +12,7 @@ const Wallet = require('../src/modules/wallet/wallet.model');
 const Transaction = require('../src/modules/payment/transaction.model');
 const walletService = require('../src/modules/wallet/wallet.service');
 const payments = require('../src/modules/payment/payment.service');
+const paymentAdmin = require('../src/modules/payment/payment-admin.service');
 
 jest.setTimeout(60000);
 beforeAll(async () => {
@@ -348,4 +349,94 @@ test('duplicate webhooks respect backoff and manual review; operator resume runs
   const secondResume = await payments.resumePaymentIntent({ cfOrderId: 'zpy_rec_hold_1', actorId, note: 'Repeat click' });
   expect(secondResume).toMatchObject({ ok: true, action: 'already_applied' });
   expect((await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).balancePaise).toBe(11000);
+});
+
+test('manual reconciliation is terminal: sweep, webhook, and resume do not double-credit', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_closed_1',
+    cfPaymentId: 'cf_rec_closed_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+    reconciliationReason: 'transient failure',
+    manualReviewRequired: true,
+  });
+
+  // Admin credits the ₹15.00 wallet manually and closes the reconciliation record.
+  await walletService.apply({
+    kind: 'user',
+    id: userId,
+    type: 'credit',
+    amountPaise: 1500,
+    reason: Transaction.REASONS.ADMIN_ADJUSTMENT_CREDIT,
+    idempotencyKey: 'admin:manual:zpy_rec_closed_1',
+    description: 'Manual reconciliation',
+  });
+  await paymentAdmin.markReconciled({ cfOrderId: 'zpy_rec_closed_1', adminId, notes: 'Credited manually' });
+
+  // Sweep, webhook replay, and explicit resume must all stop.
+  const sweep = await payments.reconcilePendingIntents();
+  expect(sweep.retried).toBe(0);
+  const replay = await payments.handleWebhook(webhook('zpy_rec_closed_1', 'cf_rec_closed_1', 15));
+  expect(replay).toMatchObject({ ok: true, action: 'already_reconciled' });
+  await expect(payments.resumePaymentIntent({ cfOrderId: 'zpy_rec_closed_1', actorId: adminId, note: 'Should fail' }))
+    .rejects.toMatchObject({ status: 409, code: 'ALREADY_RECONCILED' });
+
+  const wallet = await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean();
+  expect(wallet.balancePaise).toBe(1500);
+});
+
+test('manual closure rejects active lease and fences out an expired worker', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const adminId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_conc_1',
+    cfPaymentId: 'cf_rec_conc_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 1500,
+    status: 'captured',
+    capturedAt: new Date(Date.now() - 120000),
+    reconciliationRequired: true,
+  });
+
+  let releaseWorker;
+  const paused = new Promise((resolve) => { releaseWorker = resolve; });
+  let entered;
+  const ready = new Promise((resolve) => { entered = resolve; });
+
+  const spy = jest.spyOn(walletService, 'apply').mockImplementationOnce(async () => {
+    entered();
+    await paused;
+    return { deduped: false };
+  });
+
+  const workerPromise = payments.handleWebhook(webhook('zpy_rec_conc_1', 'cf_rec_conc_1', 15));
+  await ready;
+
+  // Active lease blocks admin closure.
+  await expect(paymentAdmin.markReconciled({ cfOrderId: 'zpy_rec_conc_1', adminId, notes: 'Too early' }))
+    .rejects.toMatchObject({ status: 409, code: 'APPLY_IN_PROGRESS' });
+
+  // Once the lease expires, admin can close and clear the lease token.
+  await PaymentIntent.updateOne({ cfOrderId: 'zpy_rec_conc_1' }, { $set: { applyingUntil: new Date(Date.now() - 1000) } });
+  const closed = await paymentAdmin.markReconciled({ cfOrderId: 'zpy_rec_conc_1', adminId, notes: 'Closed after expiry' });
+  expect(closed.reconciledAt).toBeTruthy();
+
+  // Stalled worker finishes — must NOT mark appliedAt or undo manual closure.
+  releaseWorker();
+  const workerResult = await workerPromise;
+  spy.mockRestore();
+  expect(workerResult).toMatchObject({ ok: true, action: 'lease_lost' });
+
+  const after = await PaymentIntent.findOne({ cfOrderId: 'zpy_rec_conc_1' }).lean();
+  expect(after.reconciledAt).toEqual(closed.reconciledAt);
+  expect(after.appliedAt).toBeUndefined();
+  expect(after.applyingToken).toBeUndefined();
+  expect(after.applyingUntil).toBeUndefined();
 });

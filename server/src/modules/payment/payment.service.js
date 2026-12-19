@@ -305,6 +305,7 @@ async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, no
     {
       cfOrderId,
       appliedAt: { $exists: false },
+      reconciledAt: { $exists: false },
       status: { $in: ['created', 'authorized', 'expired'] },
       ...leaseFree,
     },
@@ -318,11 +319,12 @@ async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, no
   if (captured) return { intent: captured, isRetry: false, token };
 
   // Retry: already captured, domain side-effects not yet marked applied.
-  // Automatic entry points (webhooks, verify, sweep) respect backoff and manual
-  // review holds; only an explicit operator resume may override them.
+  // Automatic entry points (webhooks, verify, sweep) respect backoff, manual
+  // review holds, and terminal manual closure (`reconciledAt`).
   const retryFilter = {
     cfOrderId,
     appliedAt: { $exists: false },
+    reconciledAt: { $exists: false },
     status: 'captured',
     $and: [
       { $or: [{ cfPaymentId }, { cfPaymentId: { $exists: false } }, { cfPaymentId: null }] },
@@ -354,8 +356,12 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
 
   if (!intent) {
     const existing = await PaymentIntent.findOne({ cfOrderId })
-      .select('status appliedAt applyingUntil manualReviewRequired nextRetryAt')
+      .select('status appliedAt reconciledAt applyingUntil manualReviewRequired nextRetryAt')
       .lean();
+    if (existing?.reconciledAt) {
+      logger.info({ cfOrderId, cfPaymentId }, 'Payment intent already manually reconciled - skipping');
+      return { ok: true, action: 'already_reconciled' };
+    }
     if (existing && existing.status === 'captured' && !existing.appliedAt) {
       if (!manualResume && existing.manualReviewRequired) {
         logger.warn({ cfOrderId, cfPaymentId }, 'Payment intent held for manual review - skipping automatic retry');
@@ -460,14 +466,14 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
     }
 
     const applied = await PaymentIntent.updateOne(
-      { _id: intent._id, applyingToken: token },
+      { _id: intent._id, applyingToken: token, reconciledAt: { $exists: false } },
       {
         $set: { appliedAt: new Date(), reconciliationRequired: false, manualReviewRequired: false },
         $unset: { applyingUntil: '', applyingToken: '', nextRetryAt: '' },
       }
     );
     if (!applied.matchedCount) {
-      logger.warn({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Lease lost before marking applied');
+      logger.warn({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Lease lost or manually closed before marking applied');
       return { ok: true, action: 'lease_lost', purpose: intent.purpose };
     }
 
@@ -483,7 +489,7 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
     const nextRetryAt = manualReview ? undefined : new Date(Date.now() + retryBackoffMs(intent.applyAttempts || 1));
     logger.error({ err: err.message, code: err.code, cfPaymentId: effectivePaymentId, purpose: intent.purpose, isRetry, manualReview }, '[PAYMENT] Side-effect failed - leaving unapplied for retry');
     await PaymentIntent.updateOne(
-      { _id: intent._id, applyingToken: token },
+      { _id: intent._id, applyingToken: token, reconciledAt: { $exists: false } },
       {
         $set: {
           reconciliationRequired: true,
@@ -578,6 +584,7 @@ async function reconcilePendingIntents({ now = Date.now(), limit = 50 } = {}) {
   const unapplied = await PaymentIntent.find({
     status: 'captured',
     appliedAt: { $exists: false },
+    reconciledAt: { $exists: false },
     manualReviewRequired: { $ne: true },
     $and: [
       { $or: [{ nextRetryAt: { $exists: false } }, { nextRetryAt: null }, { nextRetryAt: { $lte: nowDate } }] },
@@ -606,6 +613,7 @@ async function reconcilePendingIntents({ now = Date.now(), limit = 50 } = {}) {
   if (!payables.gatewayReady()) return { checked: unapplied.length, captured: 0, expired: 0, retried };
   const pending = await PaymentIntent.find({
     status: 'created',
+    reconciledAt: { $exists: false },
     createdAt: { $lte: new Date(now - RECONCILE_AFTER_MS), $gte: windowStart },
   }).sort({ createdAt: 1 }).limit(limit).lean();
 
@@ -728,8 +736,11 @@ async function refundIntent(intent, { amountPaise, reason, label, ref }) {
  */
 async function resumePaymentIntent({ cfOrderId, actorId = null, note = '' }) {
   if (!cfOrderId) throw Object.assign(new Error('cfOrderId required'), { status: 400, code: 'BAD_REQUEST' });
-  const intent = await PaymentIntent.findOne({ cfOrderId }).select('cfOrderId cfPaymentId amountPaise status appliedAt').lean();
+  const intent = await PaymentIntent.findOne({ cfOrderId }).select('cfOrderId cfPaymentId amountPaise status appliedAt reconciledAt').lean();
   if (!intent) throw Object.assign(new Error('Payment intent not found'), { status: 404, code: 'NOT_FOUND' });
+  if (intent.reconciledAt) {
+    throw Object.assign(new Error('This payment was already closed manually and cannot be resumed'), { status: 409, code: 'ALREADY_RECONCILED' });
+  }
   if (intent.appliedAt) return { ok: true, action: 'already_applied' };
   if (intent.status !== 'captured' || !intent.cfPaymentId) {
     throw Object.assign(new Error('Only captured payments can be resumed'), { status: 409, code: 'NOT_RESUMABLE' });
