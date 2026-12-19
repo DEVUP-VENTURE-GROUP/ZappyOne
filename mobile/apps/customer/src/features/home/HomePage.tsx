@@ -9,7 +9,8 @@
  * fix, it asks. Nothing here is a claim the data doesn't back.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshControl, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { Pressable, RefreshControl, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { RefreshCw, WifiOff } from 'lucide-react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import Animated, { runOnJS, useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
 import {
@@ -189,8 +190,19 @@ export function HomePage() {
     trackSearch({ category: 'all_services', lat: loc.lat, lng: loc.lng, result: svc.status === 'not_here' ? 'no_service' : 'served', userType: 'user' });
   }, [svc?.status, loc.lat, loc.lng]);
 
+  const coverageUnverified = loc.lat != null && !svc && areaFailed;
+
   function openService(s: HomeService, path?: string) {
-    // Every tap is demand; whether someone can come is answered at the booking step.
+    // Only record demand as served / no_service once coverage is actually verified for this address.
+    if (s.available === undefined) {
+      if (loc.lat == null) { setLocSheet(true); return; }
+      if (areaFailed) {
+        toast.error('Couldn’t verify coverage for this address. Tap Try again or change location.');
+        return;
+      }
+      toast('Checking coverage for your address…');
+      return;
+    }
     trackSearch({ category: s.code, lat: loc.lat, lng: loc.lng, result: s.available === false ? 'no_service' : 'served', userType: 'user' });
     router.push((path || s.path) as never);
   }
@@ -270,6 +282,19 @@ export function HomePage() {
             {nothingLive && !loadingCatalog ? <ComingSoonRow groups={comingSoon} loc={loc} /> : null}
             {settling ? <Skeleton height={Math.round((screen - spacing.base * 2) / ART_RATIO)} style={styles.heroSkel} /> : null}
             {!settling && !nothingLive && !season ? <HeroCarousel banners={heroList} domains={allDomains} onOpen={openService} onOpenBanner={openBanner} onImageError={onBannerImageError} /> : null}
+            {coverageUnverified ? (
+              <View style={styles.unverifiedBanner} accessibilityLiveRegion="polite">
+                <WifiOff size={18} color={ink[700]} />
+                <View style={styles.unverifiedText}>
+                  <Text variant="bodySmall" weight="bold" color={ink[900]}>Couldn’t check coverage for {loc.primary}</Text>
+                  <Text variant="caption" color={ink[500]}>Availability isn’t verified yet. Try again before booking.</Text>
+                </View>
+                <Pressable onPress={() => refetchArea()} accessibilityRole="button" accessibilityLabel="Retry coverage check" style={styles.retryBtn}>
+                  <RefreshCw size={14} color={zappy[700]} />
+                  <Text variant="caption" weight="bold" color={zappy[700]}>Try again</Text>
+                </Pressable>
+              </View>
+            ) : null}
             {!settling ? <SectionRail domains={catalog?.domains || []} svc={svc} /> : null}
             {/* During a festival each section rises in after the last. */}
             {settling || (loc.lat != null && !svc && checkingArea) ? <SkeletonGrid /> : <Reveal on={!!theme}><ServiceGrid domains={allDomains} onOpenArea={(d) => router.push(areaPath(d) as never)} onMore={() => router.push('/services' as never)} /></Reveal>}
@@ -311,4 +336,7 @@ const styles = StyleSheet.create({
   skelTile: { width: '23%', alignItems: 'center', gap: spacing.sm },
   skel: { width: '100%', aspectRatio: 1, borderRadius: 18, backgroundColor: slate[100] },
   skelLabel: { width: '80%', height: 10, borderRadius: 5, backgroundColor: slate[100] },
+  unverifiedBanner: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.md, borderRadius: radius.large, backgroundColor: '#fff', borderWidth: StyleSheet.hairlineWidth, borderColor: slate[200] },
+  unverifiedText: { flex: 1, gap: 2 },
+  retryBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, backgroundColor: zappy[50] },
 });

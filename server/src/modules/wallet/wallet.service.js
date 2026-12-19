@@ -71,10 +71,15 @@ async function apply({
     throw Object.assign(new Error('type must be credit or debit'), { code: 'WALLET_BAD_TYPE' });
   }
 
+  // Bounded ring size matching $slice below on Wallet.appliedOpKeys.
+  const APPLIED_KEY_RING_SIZE = 500;
+
   // Step 1: try to record the transaction. Unique idempotencyKey guarantees
-  // at-most-once application.
+  // at-most-once ledger row; Wallet.appliedOpKeys guarantees at-most-once
+  // balance bump across crashes between ledger insert and status='succeeded'.
   const signedAmount = type === 'credit' ? amountPaise : -amountPaise;
   let txn;
+  let recoveringPending = false;
   try {
     txn = await Transaction.create({
       type,
@@ -92,31 +97,39 @@ async function apply({
     });
   } catch (err) {
     if (err.code === 11000) {
-      // Already applied. Return the existing one.
       const existing = await Transaction.findOne({ idempotencyKey });
-      logger.info({ idempotencyKey }, 'Wallet apply skipped - already processed');
-      return { transaction: existing, wallet: await getOrCreate({ kind, id }), deduped: true };
+      if (!existing) throw err;
+      if (existing.status === 'succeeded') {
+        logger.info({ idempotencyKey }, 'Wallet apply skipped - already succeeded');
+        return { transaction: existing, wallet: await getOrCreate({ kind, id }), deduped: true };
+      }
+      if (existing.status === 'pending') {
+        // Previous attempt crashed before completing. Resume safely below
+        // using Wallet.appliedOpKeys so the balance moves at most once.
+        logger.warn({ idempotencyKey }, 'Wallet apply recovering pending transaction');
+        txn = existing;
+        recoveringPending = true;
+      } else {
+        // 'reversed' or 'failed': do NOT report success so callers (e.g. payment
+        // recovery) never mark the payment applied without a landed wallet move.
+        throw Object.assign(
+          new Error(`Wallet transaction ${idempotencyKey} is in terminal non-succeeded status: ${existing.status}`),
+          { status: 409, code: 'WALLET_TXN_NOT_COMPLETED' },
+        );
+      }
+    } else {
+      throw err;
     }
-    throw err;
   }
 
-  // Step 2: bump wallet balance atomically.
-  //
-  // Overdraft rules by owner kind:
-  //   - user:   hard floor at 0 (must have balance to pay)
-  //   - worker: never below 0 for a withdrawal or anything they choose.
-  //             What they OWE (commission on cash jobs, penalties) is passed
-  //             with allowDebt and always lands, however deep: the debt is
-  //             real, and hiding it helps nobody. The dues limit (worker-dues,
-  //             set in Economics) stops new work instead.
-  //
-  // Freeze semantics:
-  //   - DEBITS  on frozen wallets: always blocked (prevents withdrawals during fraud review)
-  //   - CREDITS on frozen wallets: allowed — a worker who earned money while frozen
-  //     must still receive their earnings; the freeze exists to block outflows, not
-  //     to confiscate wages already earned. Payout.service separately checks isFrozen
-  //     before any withdrawal is initiated.
-  const filter = { 'owner.kind': kind, 'owner.id': id };
+  // Step 2: bump wallet balance atomically, recording idempotencyKey in the
+  // same document write so a crash before txn.status='succeeded' is recoverable
+  // without double-crediting or double-debiting.
+  const filter = {
+    'owner.kind': kind,
+    'owner.id': id,
+    appliedOpKeys: { $ne: idempotencyKey },
+  };
   if (type === 'debit') {
     filter.isFrozen = false; // debits blocked on frozen wallets
     if (kind === 'user') {
@@ -132,21 +145,53 @@ async function apply({
       version: 1,
       [type === 'credit' ? 'lifetimeCreditedPaise' : 'lifetimeDebitedPaise']: amountPaise,
     },
+    $push: {
+      appliedOpKeys: { $each: [idempotencyKey], $slice: -APPLIED_KEY_RING_SIZE },
+    },
   };
 
   let wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
 
   if (!wallet) {
-    // Either the wallet didn't exist, or the guard failed (frozen / insufficient).
-    // Try to create + retry once.
-    await getOrCreate({ kind, id });
-    wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
+    // Check if the balance bump already landed in a prior attempt (crash between
+    // Wallet update and marking Transaction 'succeeded').
+    const existingWallet = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+    if (existingWallet?.appliedOpKeys?.includes(idempotencyKey)) {
+      const finalized = await Transaction.findOneAndUpdate(
+        { _id: txn._id, status: 'pending' },
+        { $set: { status: 'succeeded', balanceAfterPaise: txn.balanceAfterPaise ?? existingWallet.balancePaise } },
+        { new: true },
+      ) || await Transaction.findById(txn._id);
+      return { transaction: finalized, wallet: existingWallet, deduped: true };
+    }
+    if (recoveringPending && existingWallet && (existingWallet.appliedOpKeys?.length || 0) >= APPLIED_KEY_RING_SIZE) {
+      // Ambiguous: key is absent only because ring may have evicted it after balance moved.
+      throw Object.assign(
+        new Error(`Pending wallet transaction ${idempotencyKey} requires manual review (appliedOpKeys ring full)`),
+        { status: 409, code: 'WALLET_PENDING_AMBIGUOUS' },
+      );
+    }
+    if (!existingWallet) {
+      // Wallet didn't exist yet. Create and retry once.
+      await getOrCreate({ kind, id });
+      wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
+      if (!wallet) {
+        const afterCreate = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+        if (afterCreate?.appliedOpKeys?.includes(idempotencyKey)) {
+          const finalized = await Transaction.findOneAndUpdate(
+            { _id: txn._id, status: 'pending' },
+            { $set: { status: 'succeeded', balanceAfterPaise: txn.balanceAfterPaise ?? afterCreate.balancePaise } },
+            { new: true },
+          ) || await Transaction.findById(txn._id);
+          return { transaction: finalized, wallet: afterCreate, deduped: true };
+        }
+      }
+    }
   }
 
   if (!wallet) {
-    // Real failure — reverse the transaction so the ledger stays consistent.
-    txn.status = 'reversed';
-    await txn.save();
+    // Real failure (frozen / insufficient / write failure) — reverse pending row.
+    await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
     const msg = type === 'debit'
       ? (kind === 'worker'
           ? 'Not enough balance in the wallet for this.'
@@ -161,11 +206,13 @@ async function apply({
   }
 
   // Mark transaction succeeded with the post-balance snapshot.
-  txn.status = 'succeeded';
-  txn.balanceAfterPaise = wallet.balancePaise;
-  await txn.save();
+  const finalized = await Transaction.findOneAndUpdate(
+    { _id: txn._id, status: 'pending' },
+    { $set: { status: 'succeeded', balanceAfterPaise: wallet.balancePaise } },
+    { new: true },
+  ) || await Transaction.findById(txn._id);
 
-  return { transaction: txn, wallet, deduped: false };
+  return { transaction: finalized, wallet, deduped: false };
 }
 
 async function getBalance({ kind, id }) {

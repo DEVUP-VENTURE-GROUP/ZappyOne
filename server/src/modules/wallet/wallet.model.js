@@ -30,6 +30,11 @@ const walletSchema = new mongoose.Schema(
     currency: { type: String, default: 'INR' },
     isFrozen: { type: Boolean, default: false }, // admin can freeze on fraud
     version: { type: Number, default: 0 },
+
+    // Bounded ring of recently applied idempotency keys, written atomically
+    // alongside balancePaise so a crash between inserting a pending Transaction
+    // and marking it succeeded never drops or double-applies the movement.
+    appliedOpKeys: { type: [String], default: [] },
   },
   { timestamps: true }
 );
