@@ -269,3 +269,83 @@ test('expired worker cannot overwrite or clear replacement worker lease', async 
   expect(finalIntent.reconciliationRequired).toBe(false);
   expect((await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).balancePaise).toBe(9000);
 });
+
+test('wallet top-up: evicted pending key with full 500-key ring does not double-credit and escalates', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const intent = await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_evicted_1',
+    cfPaymentId: 'cf_rec_evicted_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 20000,
+    status: 'captured',
+    capturedAt: new Date(),
+  });
+  await Transaction.create({
+    type: 'credit',
+    owner: { kind: 'user', id: userId },
+    amountPaise: 20000,
+    reason: Transaction.REASONS.WALLET_TOPUP,
+    refPaymentIntentId: intent._id,
+    idempotencyKey: 'topup:cf_rec_evicted_1',
+    status: 'pending',
+  });
+  // Balance already reflects the 20000 credit, but 500 newer ops evicted its key.
+  await Wallet.create({
+    owner: { kind: 'user', id: userId },
+    balancePaise: 20000,
+    lifetimeCreditedPaise: 20000,
+    version: 501,
+    appliedOpKeys: Array.from({ length: 500 }, (_, i) => `later_op:${i}`),
+  });
+
+  await expect(payments.handleWebhook(webhook('zpy_rec_evicted_1', 'cf_rec_evicted_1', 200)))
+    .rejects.toThrow(/manual review/i);
+
+  const wallet = await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean();
+  expect(wallet.balancePaise).toBe(20000);
+  const txn = await Transaction.findOne({ idempotencyKey: 'topup:cf_rec_evicted_1' }).lean();
+  expect(txn.status).toBe('pending');
+  const afterIntent = await PaymentIntent.findById(intent._id).lean();
+  expect(afterIntent.appliedAt).toBeUndefined();
+  expect(afterIntent.reconciliationRequired).toBe(true);
+  expect(afterIntent.manualReviewRequired).toBe(true);
+});
+
+test('duplicate webhooks respect backoff and manual review; operator resume runs once', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  await PaymentIntent.create({
+    cfOrderId: 'zpy_rec_hold_1',
+    cfPaymentId: 'cf_rec_hold_1',
+    owner: { kind: 'user', id: userId },
+    purpose: 'wallet_topup',
+    amountPaise: 11000,
+    status: 'captured',
+    capturedAt: new Date(),
+    nextRetryAt: new Date(Date.now() + 5 * 60 * 1000),
+  });
+
+  const duringBackoff = await payments.handleWebhook(webhook('zpy_rec_hold_1', 'cf_rec_hold_1', 110));
+  expect(duringBackoff).toMatchObject({ ok: false, action: 'backoff_waiting' });
+  expect(await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).toBeNull();
+
+  // Place under manual review hold — duplicate webhook must still be blocked.
+  await PaymentIntent.updateOne(
+    { cfOrderId: 'zpy_rec_hold_1' },
+    { $set: { manualReviewRequired: true }, $unset: { nextRetryAt: '' } }
+  );
+  const duringManual = await payments.handleWebhook(webhook('zpy_rec_hold_1', 'cf_rec_hold_1', 110));
+  expect(duringManual).toMatchObject({ ok: false, action: 'manual_review_required' });
+  expect(await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).toBeNull();
+
+  // Authorized operator resume runs once and clears the hold.
+  const actorId = new mongoose.Types.ObjectId();
+  const resumed = await payments.resumePaymentIntent({ cfOrderId: 'zpy_rec_hold_1', actorId, note: 'Verified with ops' });
+  expect(resumed).toMatchObject({ ok: true, action: 'applied_on_retry' });
+  expect((await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).balancePaise).toBe(11000);
+
+  // Second resume is a safe no-op.
+  const secondResume = await payments.resumePaymentIntent({ cfOrderId: 'zpy_rec_hold_1', actorId, note: 'Repeat click' });
+  expect(secondResume).toMatchObject({ ok: true, action: 'already_applied' });
+  expect((await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean()).balancePaise).toBe(11000);
+});

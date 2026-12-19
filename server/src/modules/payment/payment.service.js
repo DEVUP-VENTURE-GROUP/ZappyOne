@@ -292,7 +292,7 @@ const MAX_AUTO_APPLY_ATTEMPTS = 8;
 const MAX_RETRY_BACKOFF_MS = 6 * 60 * 60 * 1000;
 const retryBackoffMs = (attempts) => Math.min(60 * 1000 * (2 ** Math.max(0, attempts - 1)), MAX_RETRY_BACKOFF_MS);
 
-async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now = new Date() }) {
+async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now = new Date(), manualResume = false }) {
   const leaseFree = {
     $or: [{ applyingUntil: { $exists: false } }, { applyingUntil: null }, { applyingUntil: { $lte: now } }],
   };
@@ -318,18 +318,27 @@ async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, no
   if (captured) return { intent: captured, isRetry: false, token };
 
   // Retry: already captured, domain side-effects not yet marked applied.
+  // Automatic entry points (webhooks, verify, sweep) respect backoff and manual
+  // review holds; only an explicit operator resume may override them.
+  const retryFilter = {
+    cfOrderId,
+    appliedAt: { $exists: false },
+    status: 'captured',
+    $and: [
+      { $or: [{ cfPaymentId }, { cfPaymentId: { $exists: false } }, { cfPaymentId: null }] },
+      leaseFree,
+    ],
+  };
+  if (!manualResume) {
+    retryFilter.manualReviewRequired = { $ne: true };
+    retryFilter.$and.push({
+      $or: [{ nextRetryAt: { $exists: false } }, { nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+    });
+  }
   const retried = await PaymentIntent.findOneAndUpdate(
+    retryFilter,
     {
-      cfOrderId,
-      appliedAt: { $exists: false },
-      status: 'captured',
-      $and: [
-        { $or: [{ cfPaymentId }, { cfPaymentId: { $exists: false } }, { cfPaymentId: null }] },
-        leaseFree,
-      ],
-    },
-    {
-      $set: { applyingUntil, applyingToken: token },
+      $set: { applyingUntil, applyingToken: token, ...(manualResume ? { manualReviewRequired: false } : {}) },
       $inc: { applyAttempts: 1 },
       $push: { events: event },
     },
@@ -340,15 +349,26 @@ async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, no
   return { intent: null, isRetry: false, token: null };
 }
 
-async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, rawPayload }) {
-  const now = new Date();
-  const { intent, isRetry, token } = await claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now });
+async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, rawPayload, manualResume = false, now = new Date() }) {
+  const { intent, isRetry, token } = await claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now, manualResume });
 
   if (!intent) {
-    const existing = await PaymentIntent.findOne({ cfOrderId }).select('status appliedAt applyingUntil').lean();
-    if (existing && existing.status === 'captured' && !existing.appliedAt && existing.applyingUntil && existing.applyingUntil > now) {
-      logger.info({ cfOrderId, cfPaymentId }, 'Payment intent is currently being applied by another worker');
-      return { ok: true, action: 'in_progress' };
+    const existing = await PaymentIntent.findOne({ cfOrderId })
+      .select('status appliedAt applyingUntil manualReviewRequired nextRetryAt')
+      .lean();
+    if (existing && existing.status === 'captured' && !existing.appliedAt) {
+      if (!manualResume && existing.manualReviewRequired) {
+        logger.warn({ cfOrderId, cfPaymentId }, 'Payment intent held for manual review - skipping automatic retry');
+        return { ok: false, action: 'manual_review_required' };
+      }
+      if (existing.applyingUntil && existing.applyingUntil > now) {
+        logger.info({ cfOrderId, cfPaymentId }, 'Payment intent is currently being applied by another worker');
+        return { ok: true, action: 'in_progress' };
+      }
+      if (!manualResume && existing.nextRetryAt && existing.nextRetryAt > now) {
+        logger.info({ cfOrderId, cfPaymentId, nextRetryAt: existing.nextRetryAt }, 'Payment intent in backoff window - skipping automatic retry');
+        return { ok: false, action: 'backoff_waiting', nextRetryAt: existing.nextRetryAt };
+      }
     }
     logger.info({ cfOrderId, cfPaymentId }, 'Payment intent not claimable - likely already processed');
     return { ok: true, action: 'already_applied_or_unknown' };
@@ -458,7 +478,8 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
     // only our own lease token, schedule backoff, and escalate missing targets
     // or exhausted retries to manual review so nothing silently drops out.
     const wasFlagged = !!intent.reconciliationRequired;
-    const manualReview = err.code === 'PAYMENT_TARGET_MISSING' || (intent.applyAttempts || 1) >= MAX_AUTO_APPLY_ATTEMPTS;
+    const MANUAL_ESCALATION_CODES = new Set(['PAYMENT_TARGET_MISSING', 'WALLET_PENDING_AMBIGUOUS', 'WALLET_TXN_NOT_COMPLETED']);
+    const manualReview = MANUAL_ESCALATION_CODES.has(err.code) || (intent.applyAttempts || 1) >= MAX_AUTO_APPLY_ATTEMPTS;
     const nextRetryAt = manualReview ? undefined : new Date(Date.now() + retryBackoffMs(intent.applyAttempts || 1));
     logger.error({ err: err.message, code: err.code, cfPaymentId: effectivePaymentId, purpose: intent.purpose, isRetry, manualReview }, '[PAYMENT] Side-effect failed - leaving unapplied for retry');
     await PaymentIntent.updateOne(
@@ -574,6 +595,7 @@ async function reconcilePendingIntents({ now = Date.now(), limit = 50 } = {}) {
         amountPaise: intent.amountPaise,
         eventName: 'reconcile.retry_apply',
         rawPayload: { source: 'reconcile_unapplied', attempt: (intent.applyAttempts || 0) + 1 },
+        now: nowDate,
       });
       if (r.ok && (r.action === 'applied_on_retry' || r.action === 'applied')) retried++;
     } catch (err) {
@@ -700,6 +722,28 @@ async function refundIntent(intent, { amountPaise, reason, label, ref }) {
   }
 }
 
+/**
+ * Explicit operator-only resume for a captured payment held in backoff or
+ * manual review after reconciliation. Records the actor in the audit events.
+ */
+async function resumePaymentIntent({ cfOrderId, actorId = null, note = '' }) {
+  if (!cfOrderId) throw Object.assign(new Error('cfOrderId required'), { status: 400, code: 'BAD_REQUEST' });
+  const intent = await PaymentIntent.findOne({ cfOrderId }).select('cfOrderId cfPaymentId amountPaise status appliedAt').lean();
+  if (!intent) throw Object.assign(new Error('Payment intent not found'), { status: 404, code: 'NOT_FOUND' });
+  if (intent.appliedAt) return { ok: true, action: 'already_applied' };
+  if (intent.status !== 'captured' || !intent.cfPaymentId) {
+    throw Object.assign(new Error('Only captured payments can be resumed'), { status: 409, code: 'NOT_RESUMABLE' });
+  }
+  return capturePayment({
+    cfOrderId: intent.cfOrderId,
+    cfPaymentId: String(intent.cfPaymentId),
+    amountPaise: intent.amountPaise,
+    eventName: 'admin.resume',
+    rawPayload: { source: 'operator_resume', actorId: actorId ? String(actorId) : null, note },
+    manualResume: true,
+  });
+}
+
 module.exports = {
   handleRazorpayWebhook,
   checkLink,
@@ -707,6 +751,7 @@ module.exports = {
   handleWebhook,
   handleCheckoutVerification,
   reconcilePendingIntents,
+  resumePaymentIntent,
   refundBookingPayment,
   refundEventPayments,
   refundOrderPayment,

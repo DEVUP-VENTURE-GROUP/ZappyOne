@@ -130,6 +130,11 @@ async function apply({
     'owner.id': id,
     appliedOpKeys: { $ne: idempotencyKey },
   };
+  if (recoveringPending) {
+    // Atomic ambiguity guard: refuse to re-apply a pending row when the bounded
+    // ring is already full and may have evicted this key after balance moved.
+    filter.$expr = { $lt: [{ $size: { $ifNull: ['$appliedOpKeys', []] } }, APPLIED_KEY_RING_SIZE] };
+  }
   if (type === 'debit') {
     filter.isFrozen = false; // debits blocked on frozen wallets
     if (kind === 'user') {
