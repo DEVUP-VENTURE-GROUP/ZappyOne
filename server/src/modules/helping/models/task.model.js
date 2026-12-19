@@ -321,6 +321,8 @@ const itemMoneySchema = new mongoose.Schema(
     /** Repaid by the customer for purchases, beyond anything held, and how. */
     customerPaidPaise: { type: Number, default: 0, min: 0 },
     collectedVia: { type: String, enum: ['cash', 'online', null], default: null },
+    /** PaymentIntent IDs already applied to itemMoney so replays never double-count. */
+    paymentIds: { type: [String], default: [] },
 
     /** Cash the helper fronted, and whether it has been paid back (§35). */
     workerAdvancePaise: { type: Number, default: 0, min: 0 },

@@ -15,12 +15,17 @@ export type Availability =
   | 'COMING_SOON'
   | 'NOT_AVAILABLE_IN_AREA'
   | 'TEMPORARILY_UNAVAILABLE'
-  | 'DISABLED_BY_ADMIN';
+  | 'DISABLED_BY_ADMIN'
+  | 'CHECKING'
+  | 'COULD_NOT_CHECK';
 
 export interface AvailabilityService { code: string; path: string; hasProviders?: boolean }
 
 /** What serviceability said for this address; null when the location is unknown or not checked yet. */
 export interface AreaAnswer { status: 'available' | 'not_here' | 'closed_now'; liveCodes: Set<string> }
+
+/** Why `area` is null: still loading, lookup failed, or no address selected yet. */
+export type AreaCheckState = 'checking' | 'failed' | 'unknown';
 
 /** Paths of the repair flows an admin has live; null until they load. */
 export type LiveFlows = Set<string> | null;
@@ -29,10 +34,18 @@ export type LiveFlows = Set<string> | null;
 const repairFlow = (path: string) => path === '/repair' || path.startsWith('/repair/');
 const basePath = (path: string) => path.split('?')[0];
 
-export function availabilityOf(service: AvailabilityService, area: AreaAnswer | null, liveFlows: LiveFlows): Availability {
+export function availabilityOf(
+  service: AvailabilityService,
+  area: AreaAnswer | null,
+  liveFlows: LiveFlows,
+  checkState: AreaCheckState = 'unknown',
+): Availability {
   const path = basePath(service.path || '');
   if (liveFlows && repairFlow(path) && !liveFlows.has(path)) return 'DISABLED_BY_ADMIN';
-  if (!area) return service.hasProviders === false ? 'COMING_SOON' : 'AVAILABLE';
+  if (!area) {
+    if (service.hasProviders === false) return 'COMING_SOON';
+    return checkState === 'checking' ? 'CHECKING' : 'COULD_NOT_CHECK';
+  }
   if (area.status === 'not_here') return 'NOT_AVAILABLE_IN_AREA';
   if (!area.liveCodes.has(service.code)) return 'COMING_SOON';
   if (area.status === 'closed_now') return 'TEMPORARILY_UNAVAILABLE';
@@ -49,6 +62,8 @@ export const BADGE: Record<Availability, string | null> = {
   NOT_AVAILABLE_IN_AREA: 'Not in your area',
   TEMPORARILY_UNAVAILABLE: 'Pros offline now',
   DISABLED_BY_ADMIN: 'Paused',
+  CHECKING: 'Checking…',
+  COULD_NOT_CHECK: 'Not checked',
 };
 
 /**

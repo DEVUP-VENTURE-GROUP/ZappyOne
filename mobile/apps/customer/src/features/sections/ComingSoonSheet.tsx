@@ -6,7 +6,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 import { useRouter } from 'expo-router';
-import { BellRing, Check, Clock, MapPin, PauseCircle } from 'lucide-react-native';
+import { BellRing, Check, Clock, MapPin, PauseCircle, RefreshCw } from 'lucide-react-native';
 import { useAppSelector } from '@zappy/core/store/hooks';
 import { servicePhoto } from '@zappy/core/shared/serviceArt';
 import { backAt } from '@zappy/core/shared/opening';
@@ -25,9 +25,9 @@ import type { CatalogService, Spot } from './useServiceAvailability';
 
 const firstPart = (address: string) => address.split(',')[0]?.trim() || 'your area';
 
-export function ComingSoonSheet({ service, state, spot, nextOpening, onClose, onProceed, onSetLocation }: {
+export function ComingSoonSheet({ service, state, spot, nextOpening, onClose, onProceed, onSetLocation, onRetry }: {
   service: CatalogService | null; state: Availability | null; spot: Spot | null; nextOpening?: unknown;
-  onClose: () => void; onProceed: (s: CatalogService) => void; onSetLocation: () => void;
+  onClose: () => void; onProceed: (s: CatalogService) => void; onSetLocation: () => void; onRetry?: () => void;
 }) {
   const router = useRouter();
   const signedIn = useAppSelector((s) => s.auth.isAuthenticated && s.auth.role === 'user');
@@ -86,6 +86,20 @@ export function ComingSoonSheet({ service, state, spot, nextOpening, onClose, on
     body = `Bookings for ${s.name.toLowerCase()} are paused. Other services are open as usual.`;
     primary = { label: 'Browse all services', icon: <PauseCircle size={16} color="#fff" />, onPress: () => { onClose(); router.push('/services' as never); } };
     secondary = null;
+  } else if (st === 'CHECKING') {
+    title = 'Checking your area';
+    body = `Confirming whether ${s.name.toLowerCase()} is open at ${place}.`;
+    primary = null;
+    secondary = null;
+  } else if (st === 'COULD_NOT_CHECK') {
+    title = spot ? 'Couldn’t check this address' : 'Set your location first';
+    body = spot
+      ? `We couldn’t verify whether ${s.name.toLowerCase()} is bookable at ${place} right now.`
+      : `Choose your address so we can check if ${s.name.toLowerCase()} is available near you.`;
+    primary = spot && onRetry
+      ? { label: 'Try again', icon: <RefreshCw size={16} color="#fff" />, onPress: () => { onClose(); onRetry(); } }
+      : { label: 'Set your location', icon: <MapPin size={16} color="#fff" />, onPress: () => { onClose(); onSetLocation(); } };
+    secondary = spot ? { label: 'Change location', onPress: () => { onClose(); onSetLocation(); } } : null;
   }
 
   // Said only after a request is saved, and only what the server really does with it.

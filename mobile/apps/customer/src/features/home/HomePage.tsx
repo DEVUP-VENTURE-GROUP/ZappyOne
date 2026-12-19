@@ -17,7 +17,7 @@ import {
   useGetAvailablePromosQuery,
 } from '@zappy/core/api';
 import { getBestPosition } from '@zappy/core/hooks/useBestPosition';
-import { loadGeoLocation, saveGeoLocation, tooRough } from '@zappy/core/lib/geoCache';
+import { loadGeoLocation, saveGeoLocation, subscribeGeoLocation, tooRough } from '@zappy/core/lib/geoCache';
 import { trackSearch } from '@zappy/core/lib/telemetry';
 import { useMyJobs } from '@zappy/core/shared/useMyJobs';
 import { useAppSelector } from '@zappy/core/store/hooks';
@@ -144,8 +144,21 @@ export function HomePage() {
     setLocSheet(false);
   }
 
-  /* What we serve here. A failed check never holds the grid in skeletons. */
-  const { data: svc, isFetching: checkingArea, refetch: refetchArea } = useGetServiceabilityQuery({ lat: loc.lat, lng: loc.lng }, { skip: loc.lat == null });
+  // Keep Home in sync when Stores or a service section updates the shared location.
+  useEffect(() => subscribeGeoLocation((next) => {
+    if (!mounted.current) return;
+    const parts = (next.address || '').split(',').map((p) => p.trim()).filter(Boolean);
+    const primary = parts[0] || 'Your location';
+    const secondary = parts.length > 1 ? parts.slice(1).join(', ') : null;
+    setLoc((prev) => (
+      prev.lat === next.lat && prev.lng === next.lng && prev.primary === primary && prev.secondary === secondary && !prev.loading
+        ? prev
+        : { primary, secondary, loading: false, lat: next.lat, lng: next.lng }
+    ));
+  }), []);
+
+  /* What we serve here. Only results for the current address are used; a failed check never holds the grid in skeletons. */
+  const { currentData: svc, isFetching: checkingArea, isError: areaFailed, refetch: refetchArea } = useGetServiceabilityQuery({ lat: loc.lat, lng: loc.lng }, { skip: loc.lat == null });
   const { data: catalog, isLoading: loadingCatalog, refetch: refetchCatalog } = useLiveCatalogQuery();
   // Back on Home: what is bookable here may have changed (a pro joined, went offline). One check, at most every 30 s.
   const lastCheck = useRef(Date.now());
@@ -209,8 +222,9 @@ export function HomePage() {
   const notHere = svc?.status === 'not_here';
   // A festival running (Admin → Festive home): its own top on home; light ones also tint the header.
   const { data: seasonData, isLoading: loadingSeason, refetch: refetchSeason } = useCurrentSeasonQuery(undefined);
-  // The layout is chosen once both are known, so the plain look never flashes before a festive one.
-  const settling = loadingCatalog || loadingSeason;
+  // The layout is chosen once catalog, season, and the current address check settle, so stale-area results never flash.
+  const checkingNewArea = loc.lat != null && !svc && checkingArea && !areaFailed;
+  const settling = loadingCatalog || loadingSeason || checkingNewArea;
   const season = !notHere && !settling ? seasonData?.season : null;
   // Each festival has a few looks; home moves to the next every 30 s.
   const theme = useFestiveLook(season?.theme, useReducedMotion());
