@@ -13,6 +13,7 @@
 const mongoose = require('mongoose');
 const PaymentIntent = require('./payment-intent.model');
 const paymentService = require('./payment.service');
+const walletService = require('../wallet/wallet.service');
 const { httpError } = require('../../core/errors');
 
 const PAGE_SIZE = 30;
@@ -173,6 +174,30 @@ async function markRefundedManually({ cfOrderId, reference, adminId }) {
 /** A captured payment whose side-effects failed was fixed by hand; close it. */
 async function markReconciled({ cfOrderId, adminId, notes = '' }) {
   const now = new Date();
+  const existing = await PaymentIntent.findOne({ cfOrderId })
+    .select('purpose owner cfPaymentId reconciliationRequired reconciledAt applyingUntil applyingToken')
+    .lean();
+  if (!existing || !existing.reconciliationRequired || existing.reconciledAt) {
+    throw httpError('Nothing to reconcile on this payment', 409, 'NOT_PENDING');
+  }
+  if (existing.applyingUntil && existing.applyingUntil > now) {
+    throw httpError('A payment recovery attempt is currently running. Wait a moment and try again.', 409, 'APPLY_IN_PROGRESS');
+  }
+
+  // Write the durable wallet closure guard BEFORE closing the intent so even a
+  // stalled worker whose lease already expired cannot credit afterward.
+  const walletOpKey = existing.purpose === 'wallet_topup' && existing.cfPaymentId
+    ? `topup:${existing.cfPaymentId}`
+    : null;
+  let opResult = null;
+  if (walletOpKey) {
+    opResult = await walletService.closeOp({
+      kind: existing.owner.kind,
+      id: existing.owner.id,
+      idempotencyKey: walletOpKey,
+    });
+  }
+
   const intent = await PaymentIntent.findOneAndUpdate(
     {
       cfOrderId,
@@ -188,8 +213,15 @@ async function markReconciled({ cfOrderId, adminId, notes = '' }) {
     { new: true },
   );
   if (!intent) {
-    const existing = await PaymentIntent.findOne({ cfOrderId }).select('reconciliationRequired reconciledAt applyingUntil').lean();
-    if (existing && existing.reconciliationRequired && !existing.reconciledAt && existing.applyingUntil && existing.applyingUntil > now) {
+    const recheck = await PaymentIntent.findOne({ cfOrderId })
+      .select('reconciliationRequired reconciledAt applyingUntil applyingToken')
+      .lean();
+    // Only undo our wallet guard if a brand-new worker acquired a fresh lease
+    // between our pre-check and the intent update above.
+    if (walletOpKey && opResult?.closed && recheck && !recheck.reconciledAt && recheck.applyingToken && recheck.applyingToken !== existing.applyingToken) {
+      await walletService.reopenOp({ kind: existing.owner.kind, id: existing.owner.id, idempotencyKey: walletOpKey }).catch(() => {});
+    }
+    if (recheck && recheck.reconciliationRequired && !recheck.reconciledAt && recheck.applyingUntil && recheck.applyingUntil > now) {
       throw httpError('A payment recovery attempt is currently running. Wait a moment and try again.', 409, 'APPLY_IN_PROGRESS');
     }
     throw httpError('Nothing to reconcile on this payment', 409, 'NOT_PENDING');

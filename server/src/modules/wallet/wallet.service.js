@@ -129,6 +129,7 @@ async function apply({
     'owner.kind': kind,
     'owner.id': id,
     appliedOpKeys: { $ne: idempotencyKey },
+    closedOpKeys: { $ne: idempotencyKey },
   };
   if (recoveringPending) {
     // Atomic ambiguity guard: refuse to re-apply a pending row when the bounded
@@ -158,9 +159,16 @@ async function apply({
   let wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
 
   if (!wallet) {
-    // Check if the balance bump already landed in a prior attempt (crash between
-    // Wallet update and marking Transaction 'succeeded').
+    // Check whether the op was permanently closed by manual reconciliation OR
+    // already landed in a prior attempt (crash before txn.status='succeeded').
     const existingWallet = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+    if (existingWallet?.closedOpKeys?.includes(idempotencyKey)) {
+      await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
+      throw Object.assign(
+        new Error(`Wallet operation ${idempotencyKey} was closed by manual reconciliation`),
+        { status: 409, code: 'WALLET_OP_CLOSED' },
+      );
+    }
     if (existingWallet?.appliedOpKeys?.includes(idempotencyKey)) {
       const finalized = await Transaction.findOneAndUpdate(
         { _id: txn._id, status: 'pending' },
@@ -182,6 +190,13 @@ async function apply({
       wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
       if (!wallet) {
         const afterCreate = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+        if (afterCreate?.closedOpKeys?.includes(idempotencyKey)) {
+          await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
+          throw Object.assign(
+            new Error(`Wallet operation ${idempotencyKey} was closed by manual reconciliation`),
+            { status: 409, code: 'WALLET_OP_CLOSED' },
+          );
+        }
         if (afterCreate?.appliedOpKeys?.includes(idempotencyKey)) {
           const finalized = await Transaction.findOneAndUpdate(
             { _id: txn._id, status: 'pending' },
@@ -298,9 +313,41 @@ async function transfer({ from, to, amountPaise, reason, transferId, description
   return { ok: true };
 }
 
+/**
+ * Permanently close an idempotency key on the wallet document so no in-flight
+ * or future recovery worker can apply it after manual reconciliation.
+ * If the key is already in `appliedOpKeys`, returns `{ closed: false, alreadyApplied: true }`.
+ */
+async function closeOp({ kind, id, idempotencyKey }) {
+  if (!idempotencyKey) throw Object.assign(new Error('idempotencyKey is required'), { code: 'WALLET_NO_IDEMPOTENCY' });
+  await getOrCreate({ kind, id });
+  const updated = await Wallet.findOneAndUpdate(
+    {
+      'owner.kind': kind,
+      'owner.id': id,
+      appliedOpKeys: { $ne: idempotencyKey },
+    },
+    { $addToSet: { closedOpKeys: idempotencyKey } },
+    { new: true },
+  );
+  if (updated) return { closed: true, alreadyApplied: false };
+  return { closed: false, alreadyApplied: true };
+}
+
+/** Roll back `closeOp` only when manual closure aborted due to a new active claim. */
+async function reopenOp({ kind, id, idempotencyKey }) {
+  if (!idempotencyKey) return;
+  await Wallet.updateOne(
+    { 'owner.kind': kind, 'owner.id': id },
+    { $pull: { closedOpKeys: idempotencyKey } },
+  );
+}
+
 module.exports = {
   getOrCreate,
   apply,
+  closeOp,
+  reopenOp,
   getBalance,
   listTransactions,
   reconcile,

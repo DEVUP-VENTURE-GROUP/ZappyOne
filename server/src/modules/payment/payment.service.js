@@ -480,11 +480,20 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
     return { ok: true, action: isRetry ? 'applied_on_retry' : 'applied', purpose: intent.purpose };
 
   } catch (err) {
+    // If an admin closed this intent while we were in flight, the shared
+    // wallet guard blocked our credit; exit cleanly without altering state.
+    if (err.code === 'WALLET_OP_CLOSED') {
+      const current = await PaymentIntent.findById(intent._id).select('reconciledAt').lean();
+      if (current?.reconciledAt) {
+        logger.info({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Wallet op blocked by manual reconciliation');
+        return { ok: true, action: 'already_reconciled', purpose: intent.purpose };
+      }
+    }
     // Side-effect failed after payment captured. Keep appliedAt unset, release
     // only our own lease token, schedule backoff, and escalate missing targets
     // or exhausted retries to manual review so nothing silently drops out.
     const wasFlagged = !!intent.reconciliationRequired;
-    const MANUAL_ESCALATION_CODES = new Set(['PAYMENT_TARGET_MISSING', 'WALLET_PENDING_AMBIGUOUS', 'WALLET_TXN_NOT_COMPLETED']);
+    const MANUAL_ESCALATION_CODES = new Set(['PAYMENT_TARGET_MISSING', 'WALLET_PENDING_AMBIGUOUS', 'WALLET_TXN_NOT_COMPLETED', 'WALLET_OP_CLOSED']);
     const manualReview = MANUAL_ESCALATION_CODES.has(err.code) || (intent.applyAttempts || 1) >= MAX_AUTO_APPLY_ATTEMPTS;
     const nextRetryAt = manualReview ? undefined : new Date(Date.now() + retryBackoffMs(intent.applyAttempts || 1));
     logger.error({ err: err.message, code: err.code, cfPaymentId: effectivePaymentId, purpose: intent.purpose, isRetry, manualReview }, '[PAYMENT] Side-effect failed - leaving unapplied for retry');

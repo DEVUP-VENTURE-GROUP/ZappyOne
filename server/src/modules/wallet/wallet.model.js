@@ -35,6 +35,11 @@ const walletSchema = new mongoose.Schema(
     // alongside balancePaise so a crash between inserting a pending Transaction
     // and marking it succeeded never drops or double-applies the movement.
     appliedOpKeys: { type: [String], default: [] },
+
+    // Durable (unsliced) set of idempotency keys permanently closed by manual
+    // payment reconciliation. Checked atomically inside every wallet mutation
+    // so a stalled worker cannot credit after an admin closes the payment.
+    closedOpKeys: { type: [String], default: [] },
   },
   { timestamps: true }
 );
