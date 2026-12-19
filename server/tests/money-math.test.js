@@ -17,6 +17,7 @@ beforeAll(async () => {
   Shop = require('../src/modules/shop/shop.model');
   ({ RepairConfig } = require('../src/modules/repair/models/config.model'));
   await require('../src/modules/payment/transaction.model').init();
+  await require('../src/modules/wallet/wallet.model').init();
 });
 afterAll(stopMongo);
 

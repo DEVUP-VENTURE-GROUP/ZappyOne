@@ -158,58 +158,59 @@ async function apply({
 
   let wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
 
-  if (!wallet) {
-    // Check whether the op was permanently closed by manual reconciliation OR
-    // already landed in a prior attempt (crash before txn.status='succeeded').
-    const existingWallet = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
-    if (existingWallet?.closedOpKeys?.includes(idempotencyKey)) {
+  const resolveExistingOutcome = async (w) => {
+    if (w?.closedOpKeys?.includes(idempotencyKey)) {
       await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
       throw Object.assign(
         new Error(`Wallet operation ${idempotencyKey} was closed by manual reconciliation`),
         { status: 409, code: 'WALLET_OP_CLOSED' },
       );
     }
-    if (existingWallet?.appliedOpKeys?.includes(idempotencyKey)) {
+    if (w?.appliedOpKeys?.includes(idempotencyKey)) {
       const finalized = await Transaction.findOneAndUpdate(
         { _id: txn._id, status: 'pending' },
-        { $set: { status: 'succeeded', balanceAfterPaise: txn.balanceAfterPaise ?? existingWallet.balancePaise } },
+        { $set: { status: 'succeeded', balanceAfterPaise: txn.balanceAfterPaise ?? w.balancePaise } },
         { new: true },
       ) || await Transaction.findById(txn._id);
-      return { transaction: finalized, wallet: existingWallet, deduped: true };
+      return { transaction: finalized, wallet: w, deduped: true };
     }
-    if (recoveringPending && existingWallet && (existingWallet.appliedOpKeys?.length || 0) >= APPLIED_KEY_RING_SIZE) {
+    if (recoveringPending && w && (w.appliedOpKeys?.length || 0) >= APPLIED_KEY_RING_SIZE) {
       // Ambiguous: key is absent only because ring may have evicted it after balance moved.
       throw Object.assign(
         new Error(`Pending wallet transaction ${idempotencyKey} requires manual review (appliedOpKeys ring full)`),
         { status: 409, code: 'WALLET_PENDING_AMBIGUOUS' },
       );
     }
+    return null;
+  };
+
+  if (!wallet) {
+    // Check whether the op was closed, already landed, or hit the full-ring guard.
+    let existingWallet = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+    const early = await resolveExistingOutcome(existingWallet);
+    if (early) return early;
+
+    // Retry when the wallet didn't exist yet OR appeared concurrently between
+    // the initial findOneAndUpdate and the follow-up read above.
     if (!existingWallet) {
-      // Wallet didn't exist yet. Create and retry once.
       await getOrCreate({ kind, id });
-      wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
-      if (!wallet) {
-        const afterCreate = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
-        if (afterCreate?.closedOpKeys?.includes(idempotencyKey)) {
-          await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
-          throw Object.assign(
-            new Error(`Wallet operation ${idempotencyKey} was closed by manual reconciliation`),
-            { status: 409, code: 'WALLET_OP_CLOSED' },
-          );
-        }
-        if (afterCreate?.appliedOpKeys?.includes(idempotencyKey)) {
-          const finalized = await Transaction.findOneAndUpdate(
-            { _id: txn._id, status: 'pending' },
-            { $set: { status: 'succeeded', balanceAfterPaise: txn.balanceAfterPaise ?? afterCreate.balancePaise } },
-            { new: true },
-          ) || await Transaction.findById(txn._id);
-          return { transaction: finalized, wallet: afterCreate, deduped: true };
-        }
-      }
+    }
+    wallet = await Wallet.findOneAndUpdate(filter, update, { new: true });
+
+    if (!wallet) {
+      existingWallet = await Wallet.findOne({ 'owner.kind': kind, 'owner.id': id });
+      const afterRetry = await resolveExistingOutcome(existingWallet);
+      if (afterRetry) return afterRetry;
     }
   }
 
   if (!wallet) {
+    // Recheck ledger before reversing/failing: another concurrent call may have
+    // completed this exact transaction between our retry read and now.
+    const latestTxn = await Transaction.findById(txn._id);
+    if (latestTxn?.status === 'succeeded') {
+      return { transaction: latestTxn, wallet: await getOrCreate({ kind, id }), deduped: true };
+    }
     // Real failure (frozen / insufficient / write failure) — reverse pending row.
     await Transaction.updateOne({ _id: txn._id, status: 'pending' }, { $set: { status: 'reversed' } });
     const msg = type === 'debit'

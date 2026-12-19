@@ -813,3 +813,77 @@ test('POST /payments/:cfOrderId/reconcile-wallet handles in-flight recovery and 
   expect(auditSpy).toHaveBeenCalledTimes(2);
   auditSpy.mockRestore();
 });
+
+test('concurrent wallet creation race: wallet appearing between first update and follow-up read retries safely once', async () => {
+  const userId = new mongoose.Types.ObjectId();
+  const key = 'topup:cf_rec_create_race_1';
+
+  const origFindOneAndUpdate = Wallet.findOneAndUpdate.bind(Wallet);
+  const origFindOne = Wallet.findOne.bind(Wallet);
+
+  // Deterministically force the exact interleaving:
+  //   1. Call 1 creates Transaction(pending) and pauses before its Wallet read.
+  //   2. Call 2 sees the first Wallet.findOneAndUpdate return null (no wallet yet),
+  //      then pauses BEFORE its follow-up Wallet.findOne.
+  //   3. Call 1 creates the Wallet doc (appliedOpKeys: []) and pauses right after.
+  //   4. Call 2 resumes Wallet.findOne and sees the newly created Wallet with empty keys.
+  //   5. All three concurrent calls finish and must all resolve cleanly with 1 credit.
+  let walletExistsGateResolve;
+  const walletExistsGate = new Promise((resolve) => { walletExistsGateResolve = resolve; });
+  let firstMissSeen = false;
+  let injectedWalletRead = false;
+
+  const findUpdateSpy = jest.spyOn(Wallet, 'findOneAndUpdate').mockImplementation(async (filter, update, opts) => {
+    const isTarget = String(filter?.['owner.id']) === String(userId);
+    const out = await origFindOneAndUpdate(filter, update, opts);
+    if (isTarget && !out && !firstMissSeen) {
+      firstMissSeen = true;
+    }
+    return out;
+  });
+
+  const findOneSpy = jest.spyOn(Wallet, 'findOne').mockImplementation(async (filter, ...rest) => {
+    const isTarget = String(filter?.['owner.id']) === String(userId);
+    if (isTarget && firstMissSeen && !injectedWalletRead && filter?.['owner.kind'] === 'user') {
+      injectedWalletRead = true;
+      // Ensure a Wallet doc exists RIGHT before the follow-up read returns,
+      // mirroring a sibling caller creating the wallet in that exact gap.
+      await Wallet.create({ owner: { kind: 'user', id: userId }, balancePaise: 0 }).catch((e) => {
+        if (e.code !== 11000) throw e;
+      });
+      walletExistsGateResolve();
+      await walletExistsGate;
+    }
+    return origFindOne(filter, ...rest);
+  });
+
+  const call = () => walletService.apply({
+    kind: 'user',
+    id: userId,
+    type: 'credit',
+    amountPaise: 15000,
+    reason: Transaction.REASONS.WALLET_TOPUP,
+    idempotencyKey: key,
+    description: 'Concurrent creation race test',
+  });
+
+  const results = await Promise.all([call(), call(), call()]);
+  findUpdateSpy.mockRestore();
+  findOneSpy.mockRestore();
+
+  // Every concurrent caller succeeds or reports the already-applied result.
+  expect(injectedWalletRead).toBe(true);
+  expect(results).toHaveLength(3);
+  expect(results.filter((r) => r.deduped === false)).toHaveLength(1);
+  expect(results.filter((r) => r.deduped === true)).toHaveLength(2);
+
+  const wallet = await Wallet.findOne({ 'owner.kind': 'user', 'owner.id': userId }).lean();
+  expect(wallet.balancePaise).toBe(15000);
+  expect(wallet.version).toBe(1);
+  expect(await walletService.reconcile({ kind: 'user', id: userId })).toMatchObject({ matched: true, balance: 15000 });
+
+  const txns = await Transaction.find({ idempotencyKey: key }).lean();
+  expect(txns).toHaveLength(1);
+  expect(txns[0].status).toBe('succeeded');
+  expect(txns[0].balanceAfterPaise).toBe(15000);
+});
