@@ -112,7 +112,7 @@ export function StoresPage() {
   const [locOpen, setLocOpen] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const { data, isLoading, isFetching, isError, refetch, fulfilledTimeStamp } = useNearbyShopsQuery({ lat: spot?.lat, lng: spot?.lng, service: service || undefined, radiusKm: RADIUS_KM }, { skip: !spot });
+  const { currentData: data, isLoading, isFetching, isError, refetch, fulfilledTimeStamp } = useNearbyShopsQuery({ lat: spot?.lat, lng: spot?.lng, service: service || undefined, radiusKm: RADIUS_KM }, { skip: !spot });
   // Newly approved stores show up when you come back to the tab, not only after a restart.
   useFreshOnFocus({ refetch, fetchedAt: fulfilledTimeStamp, skip: !spot });
   const shops: Shop[] = useMemo(() => ((data?.shops || []) as Shop[]).filter((s) => !isDemoStore(s)), [data]);
@@ -138,7 +138,7 @@ export function StoresPage() {
   async function onRefresh() { setRefreshing(true); await refetch().catch(() => {}); setRefreshing(false); }
 
   let body;
-  if (!known || (spot && isLoading)) {
+  if (!known || (spot && (isLoading || (isFetching && !data)))) {
     body = <View style={styles.list} accessibilityLabel="Loading stores">{[0, 1, 2].map((i) => (
       <View key={i} style={styles.card}><Skeleton height={140} borderRadius={0} /><View style={styles.cardBody}><Skeleton width="60%" height={14} borderRadius={6} /><Skeleton width="40%" height={11} borderRadius={6} /></View></View>
     ))}</View>;

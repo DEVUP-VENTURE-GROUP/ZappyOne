@@ -3,6 +3,7 @@ const Joi = require('joi');
 const { validate } = require('../../../middlewares/validate');
 const auditService = require('../audit.service');
 const paymentAdmin = require('../../payment/payment-admin.service');
+const paymentService = require('../../payment/payment.service');
 
 /**
  * Money → Payments. Every online payment, and the ones that need a person:
@@ -44,6 +45,47 @@ router.post('/payments/:cfOrderId/reconcile',
       const intent = await paymentAdmin.markReconciled({ cfOrderId: req.params.cfOrderId, adminId: req.auth.sub, notes: req.body.notes });
       await auditService.fromRequest(req, 'admin.payment_reconciled', { kind: intent.owner.kind, id: intent.owner.id }, null, { cfOrderId: intent.cfOrderId, notes: req.body.notes || '' });
       res.json({ ok: true });
+    } catch (err) { next(err); }
+  });
+
+// Unified payment-specific wallet reconciliation: claims the same durable
+// `topup:<cfPaymentId>` key as automatic recovery so manual and automatic paths
+// can never both credit the wallet (even before closure finishes).
+router.post('/payments/:cfOrderId/reconcile-wallet',
+  validate(Joi.object({ cfOrderId: cfOrderParam }), 'params'),
+  validate(Joi.object({ notes: Joi.string().max(500).allow('') })),
+  async (req, res, next) => {
+    try {
+      const result = await paymentAdmin.reconcileWalletTopup({ cfOrderId: req.params.cfOrderId, adminId: req.auth.sub, notes: req.body.notes || '' });
+      await auditService.fromRequest(req, 'admin.payment_reconciled_wallet', { kind: result.intent.owner.kind, id: result.intent.owner.id }, null, {
+        cfOrderId: result.intent.cfOrderId,
+        idempotencyKey: result.idempotencyKey,
+        amountPaise: result.intent.amountPaise,
+        notes: req.body.notes || '',
+        alreadyApplied: result.alreadyApplied,
+        action: result.action,
+      });
+      res.json({
+        ok: true,
+        action: result.action,
+        alreadyApplied: result.alreadyApplied,
+        idempotencyKey: result.idempotencyKey,
+        newBalancePaise: result.wallet.balancePaise,
+        transaction: result.transaction,
+      });
+    } catch (err) { next(err); }
+  });
+
+router.post('/payments/:cfOrderId/resume',
+  validate(Joi.object({ cfOrderId: cfOrderParam }), 'params'),
+  validate(Joi.object({ notes: Joi.string().max(500).allow('') })),
+  async (req, res, next) => {
+    try {
+      const result = await paymentService.resumePaymentIntent({ cfOrderId: req.params.cfOrderId, actorId: req.auth.sub, note: req.body.notes || '' });
+      const intent = await paymentAdmin.findByCfOrderId(req.params.cfOrderId);
+      const owner = intent?.owner ? { kind: intent.owner.kind, id: intent.owner.id } : { kind: 'system', id: null };
+      await auditService.fromRequest(req, 'admin.payment_resumed', owner, null, { cfOrderId: req.params.cfOrderId, notes: req.body.notes || '', result });
+      res.json(result);
     } catch (err) { next(err); }
   });
 

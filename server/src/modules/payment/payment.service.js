@@ -281,38 +281,125 @@ async function handleRazorpayWebhook(payload) {
 
 /**
  * Apply side-effects of a successful payment exactly once.
- * Atomicity: findOneAndUpdate with `appliedAt: { $exists: false }` — only one
- * concurrent webhook delivery wins; the rest see no document and bail cleanly.
+ *
+ * Atomicity: capture (`status: 'captured'`, `capturedAt`) and completion
+ * (`appliedAt`) are tracked separately. Each claim receives a unique
+ * `applyingToken` fencing token so a stalled worker whose lease expired
+ * cannot clear or overwrite a replacement worker's lease or recovery state.
  */
-async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, rawPayload }) {
-  const intent = await PaymentIntent.findOneAndUpdate(
-    { cfOrderId, appliedAt: { $exists: false } },
+const APPLY_LEASE_MS = 60 * 1000;
+const MAX_AUTO_APPLY_ATTEMPTS = 8;
+const MAX_RETRY_BACKOFF_MS = 6 * 60 * 60 * 1000;
+const retryBackoffMs = (attempts) => Math.min(60 * 1000 * (2 ** Math.max(0, attempts - 1)), MAX_RETRY_BACKOFF_MS);
+
+async function claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now = new Date(), manualResume = false }) {
+  const leaseFree = {
+    $or: [{ applyingUntil: { $exists: false } }, { applyingUntil: null }, { applyingUntil: { $lte: now } }],
+  };
+  const applyingUntil = new Date(now.getTime() + APPLY_LEASE_MS);
+  const token = crypto.randomUUID();
+  const event = { event: eventName, payload: rawPayload };
+
+  // First capture: transition from pre-capture status.
+  const captured = await PaymentIntent.findOneAndUpdate(
     {
-      $set:  { cfPaymentId, status: 'captured', appliedAt: new Date() },
-      $push: { events: { event: eventName, payload: rawPayload } },
+      cfOrderId,
+      appliedAt: { $exists: false },
+      reconciledAt: { $exists: false },
+      status: { $in: ['created', 'authorized', 'expired'] },
+      ...leaseFree,
+    },
+    {
+      $set: { cfPaymentId, status: 'captured', capturedAt: now, applyingUntil, applyingToken: token },
+      $inc: { applyAttempts: 1 },
+      $push: { events: event },
     },
     { new: true }
   );
+  if (captured) return { intent: captured, isRetry: false, token };
+
+  // Retry: already captured, domain side-effects not yet marked applied.
+  // Automatic entry points (webhooks, verify, sweep) respect backoff, manual
+  // review holds, and terminal manual closure (`reconciledAt`).
+  const retryFilter = {
+    cfOrderId,
+    appliedAt: { $exists: false },
+    reconciledAt: { $exists: false },
+    status: 'captured',
+    $and: [
+      { $or: [{ cfPaymentId }, { cfPaymentId: { $exists: false } }, { cfPaymentId: null }] },
+      leaseFree,
+    ],
+  };
+  if (!manualResume) {
+    retryFilter.manualReviewRequired = { $ne: true };
+    retryFilter.$and.push({
+      $or: [{ nextRetryAt: { $exists: false } }, { nextRetryAt: null }, { nextRetryAt: { $lte: now } }],
+    });
+  }
+  const retried = await PaymentIntent.findOneAndUpdate(
+    retryFilter,
+    {
+      $set: { applyingUntil, applyingToken: token, ...(manualResume ? { manualReviewRequired: false } : {}) },
+      $inc: { applyAttempts: 1 },
+      $push: { events: event },
+    },
+    { new: true }
+  );
+  if (retried) return { intent: retried, isRetry: true, token };
+
+  return { intent: null, isRetry: false, token: null };
+}
+
+async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, rawPayload, manualResume = false, now = new Date() }) {
+  const { intent, isRetry, token } = await claimForApply({ cfOrderId, cfPaymentId, eventName, rawPayload, now, manualResume });
 
   if (!intent) {
+    const existing = await PaymentIntent.findOne({ cfOrderId })
+      .select('status appliedAt reconciledAt applyingUntil manualReviewRequired nextRetryAt')
+      .lean();
+    if (existing?.reconciledAt) {
+      logger.info({ cfOrderId, cfPaymentId }, 'Payment intent already manually reconciled - skipping');
+      return { ok: true, action: 'already_reconciled' };
+    }
+    if (existing && existing.status === 'captured' && !existing.appliedAt) {
+      if (!manualResume && existing.manualReviewRequired) {
+        logger.warn({ cfOrderId, cfPaymentId }, 'Payment intent held for manual review - skipping automatic retry');
+        return { ok: false, action: 'manual_review_required' };
+      }
+      if (existing.applyingUntil && existing.applyingUntil > now) {
+        logger.info({ cfOrderId, cfPaymentId }, 'Payment intent is currently being applied by another worker');
+        return { ok: true, action: 'in_progress' };
+      }
+      if (!manualResume && existing.nextRetryAt && existing.nextRetryAt > now) {
+        logger.info({ cfOrderId, cfPaymentId, nextRetryAt: existing.nextRetryAt }, 'Payment intent in backoff window - skipping automatic retry');
+        return { ok: false, action: 'backoff_waiting', nextRetryAt: existing.nextRetryAt };
+      }
+    }
     logger.info({ cfOrderId, cfPaymentId }, 'Payment intent not claimable - likely already processed');
     return { ok: true, action: 'already_applied_or_unknown' };
   }
 
-  // Amount sanity check
+  const effectivePaymentId = intent.cfPaymentId || cfPaymentId;
+
+  // Amount sanity check (only needed on first capture, safe to re-check on retry).
   if (Math.abs(intent.amountPaise - amountPaise) > 100) {
-    logger.error({ expected: intent.amountPaise, got: amountPaise, cfPaymentId }, 'Amount mismatch - possible tampering');
-    // Not applied, so it must not read as captured; appliedAt stays so a replay cannot apply it.
-    await PaymentIntent.updateOne({ _id: intent._id }, { $set: { status: 'failed', failureReason: 'amount_mismatch' } });
+    logger.error({ expected: intent.amountPaise, got: amountPaise, cfPaymentId: effectivePaymentId }, 'Amount mismatch - possible tampering');
+    // Not applied, so it must not read as captured; failed status blocks any replay or sweep.
+    await PaymentIntent.updateOne(
+      { _id: intent._id, applyingToken: token },
+      { $set: { status: 'failed', failureReason: 'amount_mismatch' }, $unset: { applyingUntil: '', applyingToken: '' } }
+    );
     return { ok: false, action: 'amount_mismatch' };
   }
 
+  let walletRes = null;
   try {
     if (intent.purpose === 'subscription') {
       await subscriptionService.activateFromPayment({
         subscriptionId: intent.subscriptionId,
         paymentIntentId: intent._id,
-        cfPaymentId,
+        cfPaymentId: effectivePaymentId,
       });
       await Transaction.create({
         type: 'credit',
@@ -321,33 +408,36 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
         reason: Transaction.REASONS.SUBSCRIPTION_REVENUE,
         refSubscriptionId: intent.subscriptionId,
         refPaymentIntentId: intent._id,
-        idempotencyKey: `platform:sub:${cfPaymentId}`,
+        idempotencyKey: `platform:sub:${effectivePaymentId}`,
         description: 'Subscription payment received',
       }).catch((e) => { if (e.code !== 11000) throw e; });
 
     } else if (intent.purpose === 'event_advance_payment' || intent.purpose === 'event_remaining_payment') {
-      await require('../events/event-pay').applyPaid(intent, cfPaymentId);
+      await require('../events/event-pay').applyPaid(intent, effectivePaymentId);
 
     } else if (intent.purpose === 'dues_payment') {
-      await require('../worker/dues-pay').applyPaid({ owner: intent.owner, amountPaise: intent.amountPaise, paymentId: cfPaymentId, intentId: intent._id });
+      await require('../worker/dues-pay').applyPaid({ owner: intent.owner, amountPaise: intent.amountPaise, paymentId: effectivePaymentId, intentId: intent._id });
 
     } else if (intent.purpose === 'wallet_topup') {
-      await walletService.apply({
+      walletRes = await walletService.apply({
         kind: intent.owner.kind,
         id: intent.owner.id,
         type: 'credit',
         amountPaise: intent.amountPaise,
         reason: Transaction.REASONS.WALLET_TOPUP,
-        idempotencyKey: `topup:${cfPaymentId}`,
+        idempotencyKey: walletService.topupIdempotencyKey(effectivePaymentId),
         refs: { paymentIntentId: intent._id },
         description: 'Wallet top-up',
       });
 
     } else if (intent.purpose === 'order_payment') {
       const order = await Order.findById(intent.orderId);
-      if (order) {
+      if (!order) {
+        throw Object.assign(new Error(`Target order not found (${intent.orderId})`), { code: 'PAYMENT_TARGET_MISSING' });
+      }
+      if (order.payment?.status !== 'paid') {
         order.payment.status = 'paid';
-        order.payment.transactionId = cfPaymentId;
+        order.payment.transactionId = effectivePaymentId;
         order.payment.paidAt = new Date();
         await order.save();
       }
@@ -357,41 +447,84 @@ async function capturePayment({ cfOrderId, cfPaymentId, amountPaise, eventName, 
       // never the client's "success" callback.
       const source = intent.bookingSource || 'repair';
       const payable = payables.PAYABLES[source];
-      const booking = await payable.load(intent.bookingId || intent.orderId);
-      if (booking) {
-        payable.markPaid(booking, intent);
-        await booking.save();
-        // Commission and the provider's share are booked at settlement, once the
-        // work is done — booking revenue here would count it twice, and would
-        // leave revenue behind if the payment is later refunded.
-        if (payable.afterPaid) await payable.afterPaid(booking);
+      const targetId = intent.bookingId || intent.orderId;
+      if (!payable) {
+        throw Object.assign(new Error(`Unknown booking source (${source})`), { code: 'PAYMENT_TARGET_MISSING' });
       }
+      const booking = await payable.load(targetId);
+      if (!booking) {
+        throw Object.assign(new Error(`Target ${source} booking not found (${targetId})`), { code: 'PAYMENT_TARGET_MISSING' });
+      }
+      // Helping tracks item-money intentIds separately, so always invoke its idempotent markPaid.
+      if (source === 'helping' || !payable.isPaid(booking)) {
+        payable.markPaid(booking, intent);
+        if (booking.isModified()) await booking.save();
+      }
+      // Commission and the provider's share are booked at settlement, once the
+      // work is done — booking revenue here would count it twice, and would
+      // leave revenue behind if the payment is later refunded.
+      if (payable.afterPaid) await payable.afterPaid(booking);
     }
 
-    return { ok: true, action: 'applied', purpose: intent.purpose };
+    const applied = await PaymentIntent.updateOne(
+      { _id: intent._id, applyingToken: token, reconciledAt: { $exists: false } },
+      {
+        $set: { appliedAt: new Date(), reconciliationRequired: false, manualReviewRequired: false },
+        $unset: { applyingUntil: '', applyingToken: '', nextRetryAt: '' },
+      }
+    );
+    if (!applied.matchedCount) {
+      if (walletRes?.deduped) {
+        logger.info({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Wallet top-up already applied via shared payment key');
+        return { ok: true, action: 'already_applied', purpose: intent.purpose };
+      }
+      logger.warn({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Lease lost or manually closed before marking applied');
+      return { ok: true, action: 'lease_lost', purpose: intent.purpose };
+    }
+
+    return { ok: true, action: isRetry ? 'applied_on_retry' : 'applied', purpose: intent.purpose };
 
   } catch (err) {
-    // Side-effect failed after payment captured. Money is in Cashfree but our
-    // domain didn't apply. Mark for reconciliation + alert ops. (#95/#96)
-    logger.error({ err: err.message, cfPaymentId, purpose: intent.purpose }, '[PAYMENT] Side-effect failed - marking for reconciliation');
+    // If an admin closed this intent while we were in flight, the shared
+    // wallet guard blocked our credit; exit cleanly without altering state.
+    if (err.code === 'WALLET_OP_CLOSED') {
+      const current = await PaymentIntent.findById(intent._id).select('reconciledAt').lean();
+      if (current?.reconciledAt) {
+        logger.info({ cfOrderId: intent.cfOrderId, cfPaymentId: effectivePaymentId }, '[PAYMENT] Wallet op blocked by manual reconciliation');
+        return { ok: true, action: 'already_reconciled', purpose: intent.purpose };
+      }
+    }
+    // Side-effect failed after payment captured. Keep appliedAt unset, release
+    // only our own lease token, schedule backoff, and escalate missing targets
+    // or exhausted retries to manual review so nothing silently drops out.
+    const wasFlagged = !!intent.reconciliationRequired;
+    const MANUAL_ESCALATION_CODES = new Set(['PAYMENT_TARGET_MISSING', 'WALLET_PENDING_AMBIGUOUS', 'WALLET_TXN_NOT_COMPLETED', 'WALLET_OP_CLOSED']);
+    const manualReview = MANUAL_ESCALATION_CODES.has(err.code) || (intent.applyAttempts || 1) >= MAX_AUTO_APPLY_ATTEMPTS;
+    const nextRetryAt = manualReview ? undefined : new Date(Date.now() + retryBackoffMs(intent.applyAttempts || 1));
+    logger.error({ err: err.message, code: err.code, cfPaymentId: effectivePaymentId, purpose: intent.purpose, isRetry, manualReview }, '[PAYMENT] Side-effect failed - leaving unapplied for retry');
     await PaymentIntent.updateOne(
-      { cfOrderId: intent.cfOrderId },
+      { _id: intent._id, applyingToken: token, reconciledAt: { $exists: false } },
       {
         $set: {
           reconciliationRequired: true,
           reconciliationReason: err.message,
           reconciliationAt: new Date(),
+          manualReviewRequired: manualReview,
+          ...(nextRetryAt ? { nextRetryAt } : {}),
         },
+        $unset: { applyingUntil: '', applyingToken: '', ...(manualReview ? { nextRetryAt: '' } : {}) },
       }
     ).catch(() => {});
 
-    require('../admin/ops-alerts').raise({
-      type: 'payment_reconciliation_required',
-      title: '⚠️ Payment needs reconciliation',
-      body: `${intent.purpose}, ₹${(intent.amountPaise / 100).toFixed(0)}, ${cfPaymentId}`,
-      data: { cfPaymentId, cfOrderId: intent.cfOrderId, purpose: intent.purpose, err: err.message },
-      urgent: true,
-    }).catch(() => {});
+    if (!wasFlagged || (manualReview && !intent.manualReviewRequired)) {
+      require('../admin/ops-alerts').raise({
+        type: 'payment_reconciliation_required',
+        title: manualReview ? '⚠️ Payment requires manual review' : '⚠️ Payment needs reconciliation',
+        body: `${intent.purpose}, ₹${(intent.amountPaise / 100).toFixed(0)}, ${effectivePaymentId}${err.code ? ` (${err.code})` : ''}`,
+        data: { cfPaymentId: effectivePaymentId, cfOrderId: intent.cfOrderId, purpose: intent.purpose, err: err.message, code: err.code, manualReview },
+        urgent: true,
+      }).catch(() => {});
+    }
     throw err;
   }
 }
@@ -456,10 +589,46 @@ const RECONCILE_AFTER_MS = 2 * 60 * 1000;
 const EXPIRE_AFTER_MS = 60 * 60 * 1000;
 
 async function reconcilePendingIntents({ now = Date.now(), limit = 50 } = {}) {
-  if (!payables.gatewayReady()) return { checked: 0 };
+  const nowDate = new Date(now);
+  const windowStart = new Date(now - 24 * 60 * 60 * 1000);
+
+  // First retry captured intents whose booking/wallet update never finished
+  // regardless of intent creation age; skip ones already escalated to manual review
+  // or still waiting for their backoff window.
+  const unapplied = await PaymentIntent.find({
+    status: 'captured',
+    appliedAt: { $exists: false },
+    reconciledAt: { $exists: false },
+    manualReviewRequired: { $ne: true },
+    $and: [
+      { $or: [{ nextRetryAt: { $exists: false } }, { nextRetryAt: null }, { nextRetryAt: { $lte: nowDate } }] },
+      { $or: [{ applyingUntil: { $exists: false } }, { applyingUntil: null }, { applyingUntil: { $lte: nowDate } }] },
+    ],
+  }).sort({ capturedAt: 1, createdAt: 1 }).limit(limit).lean();
+
+  let retried = 0;
+  for (const intent of unapplied) {
+    if (!intent.cfPaymentId) continue;
+    try {
+      const r = await capturePayment({
+        cfOrderId: intent.cfOrderId,
+        cfPaymentId: String(intent.cfPaymentId),
+        amountPaise: intent.amountPaise,
+        eventName: 'reconcile.retry_apply',
+        rawPayload: { source: 'reconcile_unapplied', attempt: (intent.applyAttempts || 0) + 1 },
+        now: nowDate,
+      });
+      if (r.ok && (r.action === 'applied_on_retry' || r.action === 'applied')) retried++;
+    } catch (err) {
+      logger.warn({ err: err.message, cfOrderId: intent.cfOrderId }, '[PAYMENT] unapplied capture retry failed - will retry');
+    }
+  }
+
+  if (!payables.gatewayReady()) return { checked: unapplied.length, captured: 0, expired: 0, retried };
   const pending = await PaymentIntent.find({
     status: 'created',
-    createdAt: { $lte: new Date(now - RECONCILE_AFTER_MS), $gte: new Date(now - 24 * 60 * 60 * 1000) },
+    reconciledAt: { $exists: false },
+    createdAt: { $lte: new Date(now - RECONCILE_AFTER_MS), $gte: windowStart },
   }).sort({ createdAt: 1 }).limit(limit).lean();
 
   let captured = 0, expired = 0;
@@ -496,7 +665,7 @@ async function reconcilePendingIntents({ now = Date.now(), limit = 50 } = {}) {
       logger.warn({ err: err.message, cfOrderId: intent.cfOrderId }, '[PAYMENT] reconcile check failed - will retry');
     }
   }
-  return { checked: pending.length, captured, expired };
+  return { checked: unapplied.length + pending.length, captured, expired, retried };
 }
 
 /**
@@ -575,6 +744,31 @@ async function refundIntent(intent, { amountPaise, reason, label, ref }) {
   }
 }
 
+/**
+ * Explicit operator-only resume for a captured payment held in backoff or
+ * manual review after reconciliation. Records the actor in the audit events.
+ */
+async function resumePaymentIntent({ cfOrderId, actorId = null, note = '' }) {
+  if (!cfOrderId) throw Object.assign(new Error('cfOrderId required'), { status: 400, code: 'BAD_REQUEST' });
+  const intent = await PaymentIntent.findOne({ cfOrderId }).select('cfOrderId cfPaymentId amountPaise status appliedAt reconciledAt').lean();
+  if (!intent) throw Object.assign(new Error('Payment intent not found'), { status: 404, code: 'NOT_FOUND' });
+  if (intent.reconciledAt) {
+    throw Object.assign(new Error('This payment was already closed manually and cannot be resumed'), { status: 409, code: 'ALREADY_RECONCILED' });
+  }
+  if (intent.appliedAt) return { ok: true, action: 'already_applied' };
+  if (intent.status !== 'captured' || !intent.cfPaymentId) {
+    throw Object.assign(new Error('Only captured payments can be resumed'), { status: 409, code: 'NOT_RESUMABLE' });
+  }
+  return capturePayment({
+    cfOrderId: intent.cfOrderId,
+    cfPaymentId: String(intent.cfPaymentId),
+    amountPaise: intent.amountPaise,
+    eventName: 'admin.resume',
+    rawPayload: { source: 'operator_resume', actorId: actorId ? String(actorId) : null, note },
+    manualResume: true,
+  });
+}
+
 module.exports = {
   handleRazorpayWebhook,
   checkLink,
@@ -582,6 +776,7 @@ module.exports = {
   handleWebhook,
   handleCheckoutVerification,
   reconcilePendingIntents,
+  resumePaymentIntent,
   refundBookingPayment,
   refundEventPayments,
   refundOrderPayment,

@@ -81,14 +81,19 @@ const payable = {
   },
   /** Apply a captured payment, part by part, exactly as it was charged. */
   markPaid(task, intent) {
+    const intentId = String(intent._id);
     const split = intent.breakdown || { feePaise: intent.amountPaise, itemsPaise: 0 };
-    if (split.feePaise > 0) {
+    if (split.feePaise > 0 && String(task.paymentId) !== intentId) {
       task.paymentStatus = 'paid';
-      task.paymentId = String(intent._id);
+      task.paymentId = intentId;
     }
     if (split.itemsPaise > 0) {
-      task.itemMoney.customerPaidPaise = (task.itemMoney.customerPaidPaise || 0) + split.itemsPaise;
-      task.itemMoney.collectedVia = 'online';
+      const seen = Array.isArray(task.itemMoney.paymentIds) ? task.itemMoney.paymentIds : [];
+      if (!seen.includes(intentId)) {
+        task.itemMoney.customerPaidPaise = (task.itemMoney.customerPaidPaise || 0) + split.itemsPaise;
+        task.itemMoney.collectedVia = 'online';
+        task.itemMoney.paymentIds = [...seen, intentId];
+      }
     }
   },
 };

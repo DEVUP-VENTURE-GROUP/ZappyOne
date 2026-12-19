@@ -69,8 +69,16 @@ const paymentIntentSchema = new mongoose.Schema(
       index: true,
     },
 
-    // For double-processing prevention: set the first time we successfully
-    // apply side-effects. Idempotency key in our domain.
+    // Capture vs domain application are tracked separately so a crash between
+    // gateway capture and booking/wallet update is retried by the sweep.
+    capturedAt: Date,
+    applyingUntil: Date,
+    applyingToken: String,
+    applyAttempts: { type: Number, default: 0 },
+    nextRetryAt: Date,
+    manualReviewRequired: { type: Boolean, default: false, index: true },
+
+    // For double-processing prevention: set only after domain side-effects succeed.
     appliedAt: Date,
 
     // Raw metadata from Cashfree webhook events for audit + debugging
@@ -97,6 +105,7 @@ const paymentIntentSchema = new mongoose.Schema(
 
 paymentIntentSchema.index({ 'owner.id': 1, createdAt: -1 });
 paymentIntentSchema.index({ status: 1, createdAt: -1 });
+paymentIntentSchema.index({ status: 1, appliedAt: 1, manualReviewRequired: 1, nextRetryAt: 1 });
 paymentIntentSchema.index({ gatewayOrderId: 1 }, { unique: true, partialFilterExpression: { gatewayOrderId: { $type: 'string' } } });
 paymentIntentSchema.index({ reconciliationRequired: 1, createdAt: -1 });
 

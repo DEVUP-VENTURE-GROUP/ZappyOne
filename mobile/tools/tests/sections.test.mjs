@@ -19,9 +19,14 @@ const svc = (code, path = `/repair/${code.replace(/_/g, '-')}`, hasProviders = t
 const area = (status, codes) => ({ status, liveCodes: new Set(codes) });
 const flows = (paths) => new Set(paths);
 
-test('unknown location: bookable when someone offers it anywhere, coming soon when nobody does', () => {
-  assert.equal(availabilityOf(svc('daily_cleaning'), null, null), 'AVAILABLE');
+test('unverified location: checking stays CHECKING, failed/unknown stays COULD_NOT_CHECK, nobody-offers stays COMING_SOON', () => {
+  assert.equal(availabilityOf(svc('daily_cleaning'), null, null), 'COULD_NOT_CHECK');
+  assert.equal(availabilityOf(svc('daily_cleaning'), null, null, 'failed'), 'COULD_NOT_CHECK');
+  assert.equal(availabilityOf(svc('daily_cleaning'), null, null, 'checking'), 'CHECKING');
   assert.equal(availabilityOf(svc('salon_home', '/repair/salon-home', false), null, null), 'COMING_SOON');
+  assert.equal(availabilityOf(svc('salon_home', '/repair/salon-home', false), null, null, 'checking'), 'COMING_SOON');
+  assert.equal(canProceed('CHECKING'), false);
+  assert.equal(canProceed('COULD_NOT_CHECK'), false);
 });
 
 test('outside every service area: not available in your area, whatever the service', () => {
@@ -56,7 +61,7 @@ test('an admin-paused repair flow wins over everything; non-repair flows are not
 
 test('only AVAILABLE has no badge; every other state says why', () => {
   assert.equal(BADGE.AVAILABLE, null);
-  for (const s of ['COMING_SOON', 'NOT_AVAILABLE_IN_AREA', 'TEMPORARILY_UNAVAILABLE', 'DISABLED_BY_ADMIN']) assert.ok(BADGE[s]);
+  for (const s of ['COMING_SOON', 'NOT_AVAILABLE_IN_AREA', 'TEMPORARILY_UNAVAILABLE', 'DISABLED_BY_ADMIN', 'CHECKING', 'COULD_NOT_CHECK']) assert.ok(BADGE[s]);
 });
 
 test('sections list only real catalog services, in the bottom-bar order', () => {

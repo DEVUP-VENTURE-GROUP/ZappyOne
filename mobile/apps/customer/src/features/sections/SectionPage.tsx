@@ -75,6 +75,7 @@ export function SectionPage({ section }: { section: SectionKey }) {
 
   const open = useCallback((s: CatalogService) => {
     const state = stateOf(s);
+    if (state === 'CHECKING') return;
     trackSearch({ category: s.code, lat: spot?.lat, lng: spot?.lng, result: state === 'AVAILABLE' ? 'served' : 'no_service', userType: 'user' });
     if (state === 'AVAILABLE') { router.push(s.path as never); return; }
     setSheet({ service: s, state });
@@ -208,7 +209,7 @@ export function SectionPage({ section }: { section: SectionKey }) {
 
       <ComingSoonSheet service={sheet?.service || null} state={sheet?.state || null} spot={spot}
         nextOpening={(serviceability as { nextOpening?: unknown } | undefined)?.nextOpening}
-        onClose={() => setSheet(null)} onProceed={(s) => router.push(s.path as never)} onSetLocation={() => setLocOpen(true)} />
+        onClose={() => setSheet(null)} onProceed={(s) => router.push(s.path as never)} onSetLocation={() => setLocOpen(true)} onRetry={refetch} />
       <LocationSheet open={locOpen} onClose={() => setLocOpen(false)} onUseCurrent={useCurrent} detecting={detecting} onPick={pick} />
     </View>
   );

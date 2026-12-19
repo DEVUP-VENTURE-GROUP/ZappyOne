@@ -9,7 +9,8 @@
  * fix, it asks. Nothing here is a claim the data doesn't back.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshControl, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { Pressable, RefreshControl, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { RefreshCw, WifiOff } from 'lucide-react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import Animated, { runOnJS, useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated';
 import {
@@ -17,7 +18,7 @@ import {
   useGetAvailablePromosQuery,
 } from '@zappy/core/api';
 import { getBestPosition } from '@zappy/core/hooks/useBestPosition';
-import { loadGeoLocation, saveGeoLocation, tooRough } from '@zappy/core/lib/geoCache';
+import { loadGeoLocation, saveGeoLocation, subscribeGeoLocation, tooRough } from '@zappy/core/lib/geoCache';
 import { trackSearch } from '@zappy/core/lib/telemetry';
 import { useMyJobs } from '@zappy/core/shared/useMyJobs';
 import { useAppSelector } from '@zappy/core/store/hooks';
@@ -144,8 +145,21 @@ export function HomePage() {
     setLocSheet(false);
   }
 
-  /* What we serve here. A failed check never holds the grid in skeletons. */
-  const { data: svc, isFetching: checkingArea, refetch: refetchArea } = useGetServiceabilityQuery({ lat: loc.lat, lng: loc.lng }, { skip: loc.lat == null });
+  // Keep Home in sync when Stores or a service section updates the shared location.
+  useEffect(() => subscribeGeoLocation((next) => {
+    if (!mounted.current) return;
+    const parts = (next.address || '').split(',').map((p) => p.trim()).filter(Boolean);
+    const primary = parts[0] || 'Your location';
+    const secondary = parts.length > 1 ? parts.slice(1).join(', ') : null;
+    setLoc((prev) => (
+      prev.lat === next.lat && prev.lng === next.lng && prev.primary === primary && prev.secondary === secondary && !prev.loading
+        ? prev
+        : { primary, secondary, loading: false, lat: next.lat, lng: next.lng }
+    ));
+  }), []);
+
+  /* What we serve here. Only results for the current address are used; a failed check never holds the grid in skeletons. */
+  const { currentData: svc, isFetching: checkingArea, isError: areaFailed, refetch: refetchArea } = useGetServiceabilityQuery({ lat: loc.lat, lng: loc.lng }, { skip: loc.lat == null });
   const { data: catalog, isLoading: loadingCatalog, refetch: refetchCatalog } = useLiveCatalogQuery();
   // Back on Home: what is bookable here may have changed (a pro joined, went offline). One check, at most every 30 s.
   const lastCheck = useRef(Date.now());
@@ -176,8 +190,19 @@ export function HomePage() {
     trackSearch({ category: 'all_services', lat: loc.lat, lng: loc.lng, result: svc.status === 'not_here' ? 'no_service' : 'served', userType: 'user' });
   }, [svc?.status, loc.lat, loc.lng]);
 
+  const coverageUnverified = loc.lat != null && !svc && areaFailed;
+
   function openService(s: HomeService, path?: string) {
-    // Every tap is demand; whether someone can come is answered at the booking step.
+    // Only record demand as served / no_service once coverage is actually verified for this address.
+    if (s.available === undefined) {
+      if (loc.lat == null) { setLocSheet(true); return; }
+      if (areaFailed) {
+        toast.error('Couldn’t verify coverage for this address. Tap Try again or change location.');
+        return;
+      }
+      toast('Checking coverage for your address…');
+      return;
+    }
     trackSearch({ category: s.code, lat: loc.lat, lng: loc.lng, result: s.available === false ? 'no_service' : 'served', userType: 'user' });
     router.push((path || s.path) as never);
   }
@@ -209,8 +234,9 @@ export function HomePage() {
   const notHere = svc?.status === 'not_here';
   // A festival running (Admin → Festive home): its own top on home; light ones also tint the header.
   const { data: seasonData, isLoading: loadingSeason, refetch: refetchSeason } = useCurrentSeasonQuery(undefined);
-  // The layout is chosen once both are known, so the plain look never flashes before a festive one.
-  const settling = loadingCatalog || loadingSeason;
+  // The layout is chosen once catalog, season, and the current address check settle, so stale-area results never flash.
+  const checkingNewArea = loc.lat != null && !svc && checkingArea && !areaFailed;
+  const settling = loadingCatalog || loadingSeason || checkingNewArea;
   const season = !notHere && !settling ? seasonData?.season : null;
   // Each festival has a few looks; home moves to the next every 30 s.
   const theme = useFestiveLook(season?.theme, useReducedMotion());
@@ -256,6 +282,19 @@ export function HomePage() {
             {nothingLive && !loadingCatalog ? <ComingSoonRow groups={comingSoon} loc={loc} /> : null}
             {settling ? <Skeleton height={Math.round((screen - spacing.base * 2) / ART_RATIO)} style={styles.heroSkel} /> : null}
             {!settling && !nothingLive && !season ? <HeroCarousel banners={heroList} domains={allDomains} onOpen={openService} onOpenBanner={openBanner} onImageError={onBannerImageError} /> : null}
+            {coverageUnverified ? (
+              <View style={styles.unverifiedBanner} accessibilityLiveRegion="polite">
+                <WifiOff size={18} color={ink[700]} />
+                <View style={styles.unverifiedText}>
+                  <Text variant="bodySmall" weight="bold" color={ink[900]}>Couldn’t check coverage for {loc.primary}</Text>
+                  <Text variant="caption" color={ink[500]}>Availability isn’t verified yet. Try again before booking.</Text>
+                </View>
+                <Pressable onPress={() => refetchArea()} accessibilityRole="button" accessibilityLabel="Retry coverage check" style={styles.retryBtn}>
+                  <RefreshCw size={14} color={zappy[700]} />
+                  <Text variant="caption" weight="bold" color={zappy[700]}>Try again</Text>
+                </Pressable>
+              </View>
+            ) : null}
             {!settling ? <SectionRail domains={catalog?.domains || []} svc={svc} /> : null}
             {/* During a festival each section rises in after the last. */}
             {settling || (loc.lat != null && !svc && checkingArea) ? <SkeletonGrid /> : <Reveal on={!!theme}><ServiceGrid domains={allDomains} onOpenArea={(d) => router.push(areaPath(d) as never)} onMore={() => router.push('/services' as never)} /></Reveal>}
@@ -297,4 +336,7 @@ const styles = StyleSheet.create({
   skelTile: { width: '23%', alignItems: 'center', gap: spacing.sm },
   skel: { width: '100%', aspectRatio: 1, borderRadius: 18, backgroundColor: slate[100] },
   skelLabel: { width: '80%', height: 10, borderRadius: 5, backgroundColor: slate[100] },
+  unverifiedBanner: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.md, borderRadius: radius.large, backgroundColor: '#fff', borderWidth: StyleSheet.hairlineWidth, borderColor: slate[200] },
+  unverifiedText: { flex: 1, gap: 2 },
+  retryBtn: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 999, backgroundColor: zappy[50] },
 });

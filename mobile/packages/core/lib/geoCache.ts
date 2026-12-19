@@ -14,6 +14,15 @@ const ADDRESS_VALID_WITHIN_M = 150;
 
 export interface CachedLocation { lat: number; lng: number; accuracy?: number | null; address: string; t: number }
 
+type Listener = (loc: CachedLocation) => void;
+const listeners = new Set<Listener>();
+
+/** Subscribe to location updates made from any screen in this session. */
+export function subscribeGeoLocation(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
 /** Worse than this is a guess, not a place to send a pro (the websites' ACCURACY_BAD_M). */
 export const ACCURACY_BAD_M = 500;
 export const tooRough = (accuracy?: number | null) => typeof accuracy === 'number' && accuracy > ACCURACY_BAD_M;
@@ -30,6 +39,9 @@ export async function saveGeoLocation({ lat, lng, accuracy = null, address }: { 
     const inheritable = prev?.address && (moved == null || moved <= ADDRESS_VALID_WITHIN_M);
     const next: CachedLocation = { lat, lng, accuracy, address: address ?? (inheritable ? prev!.address : ''), t: Date.now() };
     await AsyncStorage.setItem(KEY, JSON.stringify(next));
+    for (const listener of listeners) {
+      try { listener(next); } catch { /* never let one screen break another */ }
+    }
   } catch { /* the cache is a convenience */ }
 }
 

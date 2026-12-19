@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Animated, { FadeInDown, FadeOutUp } from 'react-native-reanimated';
 import { Bell, ChevronDown, MapPin, ScanLine, Search, UserRound, Wallet, Zap } from 'lucide-react-native';
 import { useGetWalletQuery } from '@zappy/core/api';
+import { formatPaise } from '@zappy/core/shared/money';
 import { Button, Text, ZappyWordmark } from '@zappy/ui/components';
 import { accent, danger, ink, slate, zappy } from '@zappy/ui/theme/colors';
 import { radius } from '@zappy/ui/theme/radius';
@@ -86,11 +87,11 @@ function WalletChip() {
   const { data } = useGetWalletQuery(undefined);
   const paise = data?.wallet?.balancePaise;
   if (typeof paise !== 'number') return null;
-  const rupees = (paise / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 });
+  const amount = formatPaise(paise, { exact: paise % 100 !== 0 });
   return (
-    <Pressable onPress={() => router.push('/wallet' as never)} accessibilityRole="button" accessibilityLabel={`Wallet balance ₹${rupees}`} style={styles.wallet}>
+    <Pressable onPress={() => router.push('/wallet' as never)} accessibilityRole="button" accessibilityLabel={`Wallet balance ${amount}`} style={styles.wallet}>
       <Wallet size={15} color={zappy[700]} />
-      <Text variant="caption" weight="extrabold" color={zappy[700]}>₹{rupees}</Text>
+      <Text variant="caption" weight="extrabold" color={zappy[700]}>{amount}</Text>
     </Pressable>
   );
 }

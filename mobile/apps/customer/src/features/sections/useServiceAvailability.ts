@@ -3,11 +3,11 @@
  * customer is, what serviceability says there, the catalog, and which repair
  * flows are on. One place, so each screen asks the same questions the same way.
  */
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFocusEffect } from 'expo-router';
 import { useGetServiceabilityQuery, useLiveCatalogQuery, useRepairVerticalsQuery } from '@zappy/core/api';
-import { loadGeoLocation, saveGeoLocation } from '@zappy/core/lib/geoCache';
-import { availabilityOf, type AreaAnswer, type Availability } from './availability';
+import { loadGeoLocation, saveGeoLocation, subscribeGeoLocation } from '@zappy/core/lib/geoCache';
+import { availabilityOf, type AreaAnswer, type AreaCheckState, type Availability } from './availability';
 
 export interface Spot { lat: number; lng: number; address: string }
 
@@ -33,16 +33,21 @@ export function useSpot() {
     });
     return () => { live = false; };
   }, []));
+  useEffect(() => subscribeGeoLocation((next) => {
+    setSpot((prev) => (prev && prev.lat === next.lat && prev.lng === next.lng && prev.address === next.address ? prev : { lat: next.lat, lng: next.lng, address: next.address }));
+    setKnown(true);
+  }), []);
   const choose = useCallback((next: Spot) => {
     saveGeoLocation({ lat: next.lat, lng: next.lng, accuracy: 0, address: next.address });
     setSpot(next);
+    setKnown(true);
   }, []);
   return { spot, known, choose };
 }
 
 export function useServiceAvailability(spot: Spot | null) {
   const { data: catalog, isLoading: loadingCatalog, isError: catalogFailed, refetch: refetchCatalog } = useLiveCatalogQuery(undefined);
-  const { data: svc, isFetching: checking, isError: areaFailed, refetch: refetchArea } = useGetServiceabilityQuery({ lat: spot?.lat, lng: spot?.lng }, { skip: !spot });
+  const { currentData: svc, isFetching: checking, isError: areaFailed, refetch: refetchArea } = useGetServiceabilityQuery({ lat: spot?.lat, lng: spot?.lng }, { skip: !spot });
   const { data: verticals } = useRepairVerticalsQuery(undefined);
 
   // Back on the screen: bookability may have changed (a pro joined or went offline). At most every 30 s.
@@ -69,17 +74,19 @@ export function useServiceAvailability(spot: Spot | null) {
     return items ? new Set(items.filter((v) => v.status === 'live').map((v) => v.path)) : null;
   }, [verticals]);
 
-  const stateOf = useCallback((s: CatalogService): Availability => availabilityOf(s, area, liveFlows), [area, liveFlows]);
+  const areaCheckState: AreaCheckState = !spot ? 'unknown' : area ? 'unknown' : (areaFailed ? 'failed' : 'checking');
+  const stateOf = useCallback((s: CatalogService): Availability => availabilityOf(s, area, liveFlows, areaCheckState), [area, liveFlows, areaCheckState]);
 
   return {
     byCode,
     stateOf,
     area,
+    areaCheckState,
     serviceability: svc as { status?: string; zone?: { name?: string; city?: string }; fastestMin?: number | null; nextOpening?: string } | undefined,
-    loading: loadingCatalog || (!!spot && !svc && checking),
+    loading: loadingCatalog || (!!spot && !svc && checking && !areaFailed),
     /** The catalog could not be fetched at all: an error, never an empty section. */
     failed: !!catalogFailed && !catalog,
-    /** The address check failed; services still show, judged as if the location were unknown. */
+    /** The address check failed; services never claim bookability until verified for this address. */
     areaFailed: !!areaFailed && !svc,
     refetch: async () => { await Promise.all([refetchCatalog(), spot ? refetchArea() : null]); },
   };

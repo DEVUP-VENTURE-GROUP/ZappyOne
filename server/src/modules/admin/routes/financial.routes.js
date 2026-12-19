@@ -14,6 +14,7 @@ router.post(
     type: Joi.string().valid('credit', 'debit').required(),
     amountPaise: Joi.number().integer().min(1).max(10000000).required(),
     description: Joi.string().max(200).optional(),
+    cfOrderId: Joi.string().pattern(/^zpy_[a-z0-9_]{4,60}$/).optional(),
   })),
   ctrl.adjustWallet,
 );
